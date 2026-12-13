@@ -4,19 +4,22 @@ rem ===========================================================================
 rem  ADR change monitor - setup
 rem
 rem  Copies adr_change_monitor.py to %DEST%, installs Python 3 for this user if
-rem  it is missing, checks that ADR's database share can be read (that first run
-rem  records the baseline snapshot), and registers a Task Scheduler task that
-rem  runs the monitor every %EVERY% minutes in the background with no window,
-rem  whenever this user is logged on, so it also comes back after a restart.
+rem  it is missing, checks that ADR's database share can be read (that first
+rem  check records the baseline snapshot), and registers a Task Scheduler task
+rem  that keeps the monitor running in the background with no window: it is
+rem  started every 5 minutes (a copy that is already running makes the new one
+rem  exit at once), so it also comes back after a restart or a crash, as soon as
+rem  this user is logged on. It compares ADR's alignment tables every %EVERY%
+rem  seconds, and the other tables every 5 x %EVERY% seconds.
 rem
 rem    install.bat              install, or update to the files next to it
-rem    install.bat uninstall    remove the task (snapshots and changes.log stay)
+rem    install.bat uninstall    remove the task and stop the monitor (logs stay)
 rem ===========================================================================
 
 set "TASK=ADR Change Monitor"
 set "DEST=C:\ADR_Change_Monitor"
 set "DATA=\\10.0.0.3\adr4\DATA"
-set "EVERY=15"
+set "EVERY=60"
 set "PY_VER=3.12.8"
 set "SCRIPT=adr_change_monitor.py"
 rem Optional: where to download %SCRIPT% from when it isn't next to this file.
@@ -34,7 +37,7 @@ echo ==== ADR change monitor setup ====
 echo   install folder : %DEST%
 echo   reads ADR from : %DATA%
 echo   log goes to    : %OUT%\changes.log
-echo   runs every     : %EVERY% minutes
+echo   checks ADR     : alignments every %EVERY% s, the rest every 5 x %EVERY% s
 echo.
 
 rem --- 1. Python ---------------------------------------------------------------
@@ -52,6 +55,7 @@ if not defined PYW (
 echo [ok] Python: %PY%
 
 rem --- 2. Files -----------------------------------------------------------------
+call :stop_running
 if not exist "%DEST%" mkdir "%DEST%"
 if not exist "%DEST%" (
   echo Could not create %DEST%.
@@ -70,12 +74,12 @@ if not exist "%DEST%\%SCRIPT%" (
   echo Copying %SCRIPT% failed.
   goto :fail
 )
-"%PY%" -c "import json,sys; json.dump({'data': sys.argv[1], 'state': sys.argv[2]}, open(sys.argv[3], 'w'), indent=1)" "%DATA%" "%OUT%" "%DEST%\settings.json"
+"%PY%" -c "import json,sys; json.dump({'data': sys.argv[1], 'state': sys.argv[2], 'interval': float(sys.argv[3])}, open(sys.argv[4], 'w'), indent=1)" "%DATA%" "%OUT%" "%EVERY%" "%DEST%\settings.json"
 if errorlevel 1 goto :fail
 echo [ok] Files in %DEST%
 
 rem --- 3. Can this PC read ADR? (the first run records the baseline) -------------
-"%PY%" "%DEST%\%SCRIPT%" >nul 2>&1
+"%PY%" "%DEST%\%SCRIPT%" --once >nul 2>&1
 if errorlevel 1 (
   echo.
   echo Could not read ADR's database at %DATA%.
@@ -86,26 +90,29 @@ if errorlevel 1 (
 echo [ok] ADR's database can be read; snapshot saved
 
 rem --- 4. Background task ----------------------------------------------------------
-schtasks /Create /TN "%TASK%" /SC MINUTE /MO %EVERY% /IT /F /TR "\"%PYW%\" \"%DEST%\%SCRIPT%\"" >nul
+schtasks /Create /TN "%TASK%" /SC MINUTE /MO 5 /IT /F /TR "\"%PYW%\" \"%DEST%\%SCRIPT%\" run" >nul
 if errorlevel 1 (
   echo Could not create the scheduled task.
   goto :fail
 )
 rem Best effort: no 3-day time limit, keep running on battery. Older Windows: skipped.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName '%TASK%' -Settings $s | Out-Null" >nul 2>&1
-echo [ok] Task "%TASK%" created: every %EVERY% minutes
+schtasks /Run /TN "%TASK%" >nul
+echo [ok] Task "%TASK%" created and started
 echo.
-echo Done. The monitor runs every %EVERY% minutes in the background, without a
-echo window, whenever this user is logged on, also after a restart.
-echo   changes : %OUT%\changes.log
-echo   now     : "%PY%" "%DEST%\%SCRIPT%" --dry-run
+echo Done. The monitor runs in the background, without a window, whenever this
+echo user is logged on, and restarts by itself within 5 minutes after a restart.
+echo   history : %OUT%\history.txt
+echo   details : %OUT%\changes.log
+echo   status  : %OUT%\monitor.log
 echo   remove  : "%~f0" uninstall
 goto :end
 
 rem ===========================================================================
 :uninstall
 schtasks /Delete /TN "%TASK%" /F >nul 2>&1
-echo Task "%TASK%" removed. Snapshots and changes.log kept in %OUT%.
+call :stop_running
+echo Task "%TASK%" removed and the monitor stopped. Logs kept in %OUT%.
 goto :end
 
 rem ===========================================================================
@@ -169,6 +176,14 @@ if not errorlevel 1 (
 ) else (
   powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; (New-Object Net.WebClient).DownloadFile('%~1', '%~2')"
 )
+exit /b 0
+
+:stop_running
+rem Stops the running copy (its pid is in monitor.pid), only if that pid is pythonw.exe.
+if not exist "%OUT%\monitor.pid" exit /b 0
+set /p RUNPID=<"%OUT%\monitor.pid"
+if defined RUNPID taskkill /F /FI "PID eq %RUNPID%" /FI "IMAGENAME eq pythonw.exe" >nul 2>&1
+del "%OUT%\monitor.pid" >nul 2>&1
 exit /b 0
 
 rem ===========================================================================
