@@ -53,11 +53,33 @@ longer one keeps the log lighter. To change it, `set ADRCHG_EVERY=30` before run
 
 ## Output
 
-`C:\ADR_Change_Monitor\adr_changes\`:
+`C:\ADR_Change_Monitor\adr_changes\` (or wherever it was installed):
 
-- `changes.log`: one report per run (changes, logins/logouts, who was logged in, read errors)
+- **`history.txt`: start here.** Everything in one file, one line per event, oldest first,
+  grouped by day: logins, logouts and every change, with who did it.
+- `changes.log`: the full report of every run, with every changed field
 - `*.json`: the last snapshot of each table; deleting them makes the next run start a new
   baseline
+
+```
+---- Sunday 2026-12-13 --------------------------------------------------
+14:18:02            Joana                    logged in to Gestão
+14:15-14:30         Joana                    Linha de alinhamento: added 7 lines to "A_DISCO_AZUL 36": ...
+14:15-14:30         Joana?                   Música: changed "Artist - Song": Estilo: Pop -> Rock
+14:25:40            Joana                    logged out (after 0h07)
+```
+
+- Logins and logouts have exact times. ADR doesn't record when an edit was made, so edits show
+  the 15-minute window they happened in.
+- A name is who ADR recorded (scheduling tables). A name with `?` means ADR didn't record who
+  made the edit, and that is who was logged in at the time. `(nobody logged in)` usually means
+  ADR itself (for example, deleting old alignments).
+- A new `history.txt` starts with the last 90 days of logins and logouts from ADR's own session
+  history; edits are tracked from that day on.
+- ADR leaves many sessions without a logout (crashes). One of those counts as ended at that
+  user's next login, and after 24 hours at most.
+- If `history.txt` is open in a program that locks it (Excel, Word), the new lines are written by
+  the next run instead. Notepad doesn't lock it.
 
 To see what changed since the last run, without waiting for it and without updating the
 snapshot:
