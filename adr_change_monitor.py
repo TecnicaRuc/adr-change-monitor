@@ -328,13 +328,18 @@ def diff_session(data_dir, state_dir, baseline, dry_run, report, found):
 
 
 # ============================================================================= #
-# history.txt: everything in one file, one line per event, oldest first, so it
-# reads top to bottom. changes.log keeps the full per-run reports.
+# history.txt: everything in one file, oldest first, grouped by day: logins and
+# logouts, each alignment at its air time, and every change, with who did it;
+# then everything programmed from now on. It is rebuilt each run from events.jsonl
+# (one event per line, only ever appended). changes.log keeps the full reports.
 # ============================================================================= #
 HISTORY = "history.txt"
-HISTORY_STATE = "history_state.json"   # last run time, last day header, unwritten lines
-BACKFILL_DAYS = 90                     # new history.txt: logins from this far back
+EVENTS = "events.jsonl"
+HISTORY_STATE = "history_state.json"   # last run time, alignments shown up to when
+BACKFILL_DAYS = 90                     # new history: logins and alignments this far back
 OPEN_SESSION_MAX = datetime.timedelta(hours=24)
+MAX_ITEMS = 8                          # items listed under an alignment
+COL = 20                               # where the "who" column starts
 NAMES = {
     "Alinhamentos.DB": "Alinhamento",
     "Linha Alinhamento.DB": "Linha de alinhamento",
@@ -346,15 +351,17 @@ NAMES = {
     "Config.DB": "Configuração",
 }
 HISTORY_INTRO = """\
-ADR change history: logins, logouts and every change to ADR's tables, oldest first.
+ADR history: logins, programmed alignments and every change to ADR, oldest first.
+Rebuilt every 15 minutes; the last part lists everything programmed from now on.
 
 How to read it:
-  14:18:02            exact time (logins and logouts)
+  14:18:02            exact time (logins, logouts, alignments going on air)
   14:15-14:30         ADR doesn't record when an edit was made: it happened in this window
   Joana               ADR recorded who did it
   Joana?              ADR didn't record who did it; Joana was the one logged in then
   (nobody logged in)  ADR itself, or someone not logged in to Gestão
-Logins and logouts go back {days} days, from ADR's own session history.
+  ON AIR              an alignment's programmed start, with what's in it and who added it
+Logins and alignments go back {days} days, from what ADR still has.
 Edits are tracked from {start}, when this file was started.
 """
 
@@ -422,14 +429,88 @@ def _join(*parts):
     return " ".join(p for p in parts if p)
 
 
-def item_text(tbl, rec, align_names):
-    """A row as a person would name it, e.g. "Artist - Song" or "Show" (2026-12-13 15:00)."""
+def fmt_len(ms):
+    if not isinstance(ms, int) or ms <= 0:
+        return ""
+    s = ms // 1000
+    h, m = divmod(s // 60, 60)
+    return f"{h}:{m:02d}:{s % 60:02d}" if h else f"{m}:{s % 60:02d}"
+
+
+def field_changes(diffs, n=6):
+    parts = [f"{c}: {_clip(o)} -> {_clip(nv)}" for c, o, nv in diffs[:n]]
+    if len(diffs) > n:
+        parts.append(f"+{len(diffs) - n} more")
+    return "; ".join(parts)
+
+
+# --- alignments -------------------------------------------------------------- #
+class Alignments:
+    """Alignments and their lines, current and as of the previous run."""
+
+    def __init__(self, found):
+        rows = found.get("rows", {})
+        a = found.get("Alinhamentos.DB", {})
+        l = found.get("Linha Alinhamento.DB", {})
+        self.now = rows.get("Alinhamentos.DB", {})
+        self.prev = a.get("prev_rows", {})
+        self.lines = self._by_alignment(rows.get("Linha Alinhamento.DB", {}))
+        self.prev_lines = self._by_alignment(l.get("prev_rows", {}))
+
+    @staticmethod
+    def _by_alignment(lines):
+        out = {}
+        for k, rec in sorted(lines.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
+            out.setdefault(_g(rec, "ID Alinhamento"), []).append(rec)
+        return out
+
+    def get(self, aid):
+        return self.now.get(aid) or self.prev.get(aid)
+
+    def lines_of(self, aid):
+        return self.lines.get(aid) or self.prev_lines.get(aid) or []
+
+    def title(self, aid, rec=None):
+        """'"A_ORIGAMI 1" for Sun 2026-12-13 10:00 (58:56)', or '#123' if unknown."""
+        rec = rec or self.get(aid)
+        if not rec:
+            return f"alignment #{aid}"
+        when = air_time(rec)
+        length = fmt_len(rec.get("TempoMS")) or fmt_len(rec.get("Tempo"))
+        return _join(f'"{_g(rec, "Nome")}"', f"for {when:%a %Y-%m-%d %H:%M}" if when else "",
+                     f"({length})" if length else "")
+
+    def programmer(self, aid, rec=None):
+        rec = rec or self.get(aid) or {}
+        users = []
+        for line in self.lines_of(aid):
+            u = str(line.get("Utilizador", "")).strip()
+            if u and u not in users:
+                users.append(u)
+        u = str(rec.get("Utilizador", "")).strip()
+        if u and u not in users:
+            users.append(u)
+        return " + ".join(users)
+
+
+def air_time(rec):
+    t = _dt(rec, "Data", "Hora")
+    return t if t and t.year >= 2000 else None   # 1899-12-30 = no date
+
+
+def item_lines(lines, n=MAX_ITEMS):
+    out = [f"{fmt_len(r.get('Tempo Ms')):>8}  {_g(r, 'Nome ficheiro') or _g(r, 'Tema')}"
+           for r in lines[:n]]
+    if len(lines) > n:
+        out.append(f"{'':>8}  +{len(lines) - n} more")
+    return out
+
+
+def item_text(tbl, rec):
+    """A row as a person would name it, e.g. "Artist - Song"."""
     if tbl in ("Musica1.DB", "Jingles.DB", "Spots.DB"):
         name = " - ".join(p for p in (_g(rec, "Interprete"), _g(rec, "Tema")) if p)
         return f'"{name or _g(rec, "Nome ficheiro")}"'
-    if tbl == "Alinhamentos.DB":
-        when = _join(_g(rec, "Data"), _g(rec, "Hora"))
-        return _join(f'"{_g(rec, "Nome")}"', f"({when})" if when else "")
     if tbl == "Playlist.DB":
         when = _join(_g(rec, "Data"), _g(rec, "Hora"))
         return _join(f'"{_g(rec, "Nome Alinhamento")}"', f"({when})" if when else "")
@@ -442,63 +523,145 @@ def item_text(tbl, rec, align_names):
     return "ADR settings"
 
 
-def alignment_of(rec, align_names):
-    aid = _g(rec, "ID Alinhamento")
-    return f'"{align_names[aid]}"' if aid in align_names else f"#{aid or '?'}"
-
-
-def field_changes(diffs, n=6):
-    parts = [f"{c}: {_clip(o)} -> {_clip(nv)}" for c, o, nv in diffs[:n]]
-    if len(diffs) > n:
-        parts.append(f"+{len(diffs) - n} more")
-    return "; ".join(parts)
-
-
 def edit_events(found, candidates):
-    """[(who, text)] for the table changes of one run."""
-    align_names = {}
-    for rows in (found.get("Alinhamentos.DB", {}).get("prev_rows", {}),
-                 found.get("rows", {}).get("Alinhamentos.DB", {})):
-        for k, rec in rows.items():
-            align_names[k] = _g(rec, "Nome")
+    """[(who, text, more lines)] for the table changes of one run."""
+    al = Alignments(found)
     out = []
-    for tbl in STATE_TABLES:
+    a = found.get("Alinhamentos.DB", {"added": [], "removed": [], "changed": []})
+    added_ids = {_g(r, "Id") for r in a["added"]}
+    removed_ids = {_g(r, "Id") for r in a["removed"]}
+
+    l = found.get("Linha Alinhamento.DB") or {"added": [], "removed": [], "changed": []}
+    items_changed = {_g(r, "ID Alinhamento") for r in l["added"] + l["removed"]} | \
+                    {_g(n, "ID Alinhamento") for _, n, _ in l["changed"]}
+
+    # Alignments: one event each, with what's in them.
+    for rec in a["added"]:
+        aid = _g(rec, "Id")
+        out.append((al.programmer(aid, rec) or candidates, f"programmed {al.title(aid, rec)}",
+                    item_lines(al.lines_of(aid))))
+    now = datetime.datetime.now()
+    for rec in a["removed"]:
+        t = air_time(rec)
+        if t and t < now:   # ADR deletes alignments once they've aired (ApagaAlinhamento)
+            out.append(("ADR", f"cleared aired alignment {al.title(_g(rec, 'Id'), rec)}", []))
+        else:
+            out.append((candidates, f"removed alignment {al.title(_g(rec, 'Id'), rec)}", []))
+    for old, new, d in a["changed"]:
+        aid = _g(new, "Id")
+        if aid in items_changed and {c for c, _, _ in d} <= {"Tempo", "TempoMS"}:
+            continue   # just the new length, shown with the items below
+        out.append((str(new.get("Utilizador", "")).strip() or candidates,
+                    f"changed alignment {al.title(aid, new)}: {field_changes(d)}", []))
+
+    # Items added to / removed from / changed in an alignment that is not itself new or gone.
+    l = found.get("Linha Alinhamento.DB")
+    if l:
+        skip = added_ids | removed_ids
+        by_aid = {}
+        for action, recs in (("added", l["added"]), ("removed", l["removed"])):
+            for rec in recs:
+                aid = _g(rec, "ID Alinhamento")
+                if aid not in skip:
+                    by_aid.setdefault(aid, {"added": [], "removed": []})[action].append(rec)
+        for aid, g in by_aid.items():
+            adders = sorted({str(r.get("Utilizador", "")).strip() for r in g["added"]} - {""})
+            who = " + ".join(adders) or candidates
+            n_add, n_rem = len(g["added"]), len(g["removed"])
+            plural = lambda n: "1 item" if n == 1 else f"{n} items"
+            if n_add and n_rem:   # e.g. ADR's Server rebuilding an ad break
+                more = (["+ " + x for x in item_lines(g["added"])] +
+                        ["- " + x for x in item_lines(g["removed"])])
+                out.append((who, f"changed items in {al.title(aid)}: "
+                                 f"{plural(n_add)} in, {plural(n_rem)} out", more))
+            elif n_add:
+                out.append((who, f"added {plural(n_add)} to {al.title(aid)}", item_lines(g["added"])))
+            else:
+                out.append((candidates, f"removed {plural(n_rem)} from {al.title(aid)}",
+                            item_lines(g["removed"])))
+        groups = {}
+        for old, new, d in l["changed"]:
+            aid = _g(new, "ID Alinhamento")
+            w = str(new.get("Utilizador", "")).strip() or candidates
+            groups.setdefault((aid, w), []).append(f"{_g(new, 'Nome ficheiro')}: {field_changes(d)}")
+        for (aid, w), more in groups.items():
+            what = "1 item" if len(more) == 1 else f"{len(more)} items"
+            out.append((w, f"changed {what} in {al.title(aid)}", more[:MAX_ITEMS]))
+
+    # Playlist rows mirror alignments: only report those not already covered above.
+    p = found.get("Playlist.DB")
+    if p:
+        covered = added_ids | removed_ids
+        for action, recs in (("added", p["added"]), ("removed", p["removed"])):
+            for rec in recs:
+                if _g(rec, "ID Alinhamento") not in covered:
+                    w = candidates if action == "removed" else (str(rec.get("Utilizador", "")).strip()
+                                                                or candidates)
+                    out.append((w, f"Playlist: {action} {item_text('Playlist.DB', rec)}", []))
+        for old, new, d in p["changed"]:
+            if (_g(new, "ID Alinhamento") in items_changed
+                    and {c for c, _, _ in d} <= {"Hora", "Data"}):
+                continue   # start time recalculated after its items changed
+            out.append((str(new.get("Utilizador", "")).strip() or candidates,
+                        f"Playlist: changed {item_text('Playlist.DB', new)}: {field_changes(d)}", []))
+
+    # Library, jingles, spots, settings.
+    for tbl in ("Musica1.DB", "Jingles.DB", "Spots.DB", "GSpots.DB", "Config.DB"):
         f = found.get(tbl)
         if not f:
             continue
-        name = NAMES.get(tbl, tbl)
-
-        def who(rec):
-            u = str(rec.get("Utilizador", "")).strip()
-            return u or candidates
-
-        if tbl == "Linha Alinhamento.DB":
-            # A whole alignment gets many lines at once: one event per alignment and action.
-            for action, prep, recs in (("added", "to", f["added"]), ("removed", "from", f["removed"]),
-                                       ("changed", "in", [n for _, n, _ in f["changed"]])):
-                groups = {}
-                for rec in recs:
-                    w = candidates if action == "removed" else who(rec)
-                    groups.setdefault((alignment_of(rec, align_names), w), []).append(rec)
-                for (align, w), grp in groups.items():
-                    if len(grp) == 1:
-                        text = f"{name}: {action} {item_text(tbl, grp[0], align_names)} {prep} {align}"
-                        if action == "changed":
-                            d = next(d for _, n, d in f["changed"] if n is grp[0])
-                            text += f": {field_changes(d)}"
-                    else:
-                        files = ", ".join(item_text(tbl, r, align_names) for r in grp[:4])
-                        more = f" +{len(grp) - 4} more" if len(grp) > 4 else ""
-                        text = f"{name}: {action} {len(grp)} lines {prep} {align}: {files}{more}"
-                    out.append((w, text))
-            continue
+        name = NAMES[tbl]
         for rec in f["added"]:
-            out.append((who(rec), f"{name}: added {item_text(tbl, rec, align_names)}"))
+            out.append((candidates, f"{name}: added {item_text(tbl, rec)}", []))
         for rec in f["removed"]:
-            out.append((candidates, f"{name}: removed {item_text(tbl, rec, align_names)}"))
+            out.append((candidates, f"{name}: removed {item_text(tbl, rec)}", []))
         for old, new, d in f["changed"]:
-            out.append((who(new), f"{name}: changed {item_text(tbl, new, align_names)}: {field_changes(d)}"))
+            out.append((candidates, f"{name}: changed {item_text(tbl, new)}: {field_changes(d)}", []))
     return out
+
+
+def on_air_events(found, since, until):
+    """Alignments whose programmed start is in (since, until]."""
+    al = Alignments(found)
+    out = []
+    for aid, rec in al.now.items():
+        t = air_time(rec)
+        if t and since < t <= until:
+            out.append(event(t, f"{t:%H:%M:%S}", al.programmer(aid, rec),
+                             f"ON AIR {al.title(aid, rec).split(' for ')[0]}"
+                             + (f" ({fmt_len(rec.get('TempoMS'))})" if fmt_len(rec.get('TempoMS')) else ""),
+                             item_lines(al.lines_of(aid))))
+    return out
+
+
+def coming_up(found, now):
+    al = Alignments(found)
+    rows = sorted(((air_time(r), aid, r) for aid, r in al.now.items()
+                   if air_time(r) and air_time(r) > now), key=lambda x: x[0])
+    out = ["", "=" * 90, f"PROGRAMMED IN ADR FROM NOW ON  (as of {now:%Y-%m-%d %H:%M}: "
+           f"{len(rows)} alignments)", "=" * 90]
+    day = ""
+    starts = [t.replace(microsecond=0) for t, _, _ in rows]
+    clashes = sum(1 for i in range(1, len(starts)) if starts[i] == starts[i - 1])
+    if clashes:
+        out.append(f"!! {clashes} time(s) two alignments are programmed to start at the same time:"
+                   " look for CLASH below")
+    for i, (t, aid, rec) in enumerate(rows):
+        if t.strftime("%Y-%m-%d") != day:
+            day = t.strftime("%Y-%m-%d")
+            out.append(f"\n---- {t:%A} {day} " + "-" * 50)
+        length = fmt_len(rec.get("TempoMS"))
+        clash = "   !! CLASH: same start as the one above" if i and starts[i - 1] == starts[i] else ""
+        out.append(f"{t:%H:%M:%S}".ljust(COL) + f"{al.programmer(aid, rec):<24} "
+                   + _join(f'"{_g(rec, "Nome")}"', f"({length})" if length else "") + clash)
+        out += [" " * COL + ln for ln in item_lines(al.lines_of(aid))]
+    if not rows:
+        out.append("(nothing)")
+    return out
+
+
+def event(t, clock, who, text, more=()):
+    return {"t": t.isoformat(), "clock": clock, "who": who or "", "text": text, "more": list(more)}
 
 
 def _clock(start, end):
@@ -530,76 +693,102 @@ def previous_run_time(state_dir):
     return None
 
 
-def update_history(state_dir, found, now, prev_run, dry_run):
-    st_path = os.path.join(state_dir, HISTORY_STATE)
-    st = load_json(st_path) or {}
-    path = os.path.join(state_dir, HISTORY)
-    starting = not st and not os.path.exists(path)
-    spans = session_spans(found.get("sessions", {}))
-    events = []   # (sort time, clock, who, text)
-
-    # Logins and logouts: exact times.
-    if starting:
-        since = now - datetime.timedelta(days=BACKFILL_DAYS)
-        session_recs = [rec for u, t_in, _, rec in spans if t_in >= since]
-    else:
-        session_recs = found.get("logins", []) + found.get("logouts", [])
-    seen = set()
-    for rec in session_recs:
+def session_events(recs, logins):
+    out = []
+    for rec in recs:
         user = str(rec.get("Utilizador", "")).strip() or "?"
         prog = str(rec.get("Programa", "")).strip()
         t_in = _dt(rec, "DataEntrada", "HoraEntrada")
         t_out = _dt(rec, "DataSaida", "HoraSaida")
-        key = id(rec)
-        if key in seen:
-            continue
-        seen.add(key)
-        new_login = starting or any(rec is r for r in found.get("logins", []))
-        if t_in and new_login:
-            events.append((t_in, f"{t_in:%H:%M:%S}", user, f"logged in{' to ' + prog if prog else ''}"))
+        if t_in and any(rec is r for r in logins):
+            out.append(event(t_in, f"{t_in:%H:%M:%S}", user, f"logged in{' to ' + prog if prog else ''}"))
         if t_out and (t_in is None or t_out >= t_in):
             mins = int((t_out - t_in).total_seconds() // 60) if t_in else None
             took = f" (after {mins // 60}h{mins % 60:02d})" if mins is not None else ""
-            events.append((t_out, f"{t_out:%H:%M:%S}", user, f"logged out{took}"))
+            out.append(event(t_out, f"{t_out:%H:%M:%S}", user, f"logged out{took}"))
+    return out
+
+
+def render(events, intro, tail):
+    lines = [intro]
+    day = ""
+    for e in sorted(events, key=lambda e: e["t"]):
+        d = e["t"][:10]
+        if d != day:
+            day = d
+            lines.append(f"\n---- {datetime.date.fromisoformat(d):%A} {d} " + "-" * 50)
+        lines.append(e["clock"].ljust(COL) + f"{e['who']:<24} {e['text']}")
+        lines += [" " * COL + m for m in e["more"]]
+    return "\n".join(lines + tail) + "\n"
+
+
+def update_history(state_dir, found, now, prev_run, dry_run):
+    st_path = os.path.join(state_dir, HISTORY_STATE)
+    ev_path = os.path.join(state_dir, EVENTS)
+    st = load_json(st_path) or {}
+    starting = not os.path.exists(ev_path)
+    sessions = found.get("sessions", {})
+    spans = session_spans(sessions)
+    new = []
+
+    # Logins and logouts: exact times. A new history starts with the last BACKFILL_DAYS.
+    if starting:
+        since = now - datetime.timedelta(days=BACKFILL_DAYS)
+        recs = [rec for u, t_in, _, rec in spans if t_in >= since]
+        new += session_events(recs, recs)
+        st["started"] = now.isoformat()
+    else:
+        new += session_events(found.get("logins", []) + found.get("logouts", []),
+                              found.get("logins", []))
+
+    # Alignments that went on air since the last run (a new history: the last BACKFILL_DAYS).
+    try:
+        shown_to = datetime.datetime.fromisoformat(st["aired_through"])
+    except (KeyError, ValueError):
+        shown_to = now - datetime.timedelta(days=BACKFILL_DAYS)
+    new += on_air_events(found, shown_to, now)
 
     # Edits: ADR keeps no edit time, so they are placed at the end of the window.
     start = prev_run if prev_run and prev_run < now else None
     candidates = maybe(users_during(spans, start or now, now))
     clock = _clock(start, now)
-    for w, text in edit_events(found, candidates):
-        events.append((now, clock, w, text))
-
-    events.sort(key=lambda e: e[0])
-    lines = []
-    if starting:
-        lines.append(HISTORY_INTRO.format(days=BACKFILL_DAYS, start=f"{now:%Y-%m-%d %H:%M}"))
-    last_day = st.get("last_day", "")
-    for t, clk, w, text in events:
-        day = t.strftime("%Y-%m-%d")
-        if day != last_day:
-            lines.append(f"\n---- {t:%A} {day} " + "-" * 50)
-            last_day = day
-        lines.append(f"{clk:<19} {w:<24} {text}")
+    for w, text, more in edit_events(found, candidates):
+        new.append(event(now, clock, w, text, more))
 
     if dry_run:
-        if events:
-            print("\nhistory.txt would get:\n" + "\n".join(lines))
+        if new:
+            print("\nhistory.txt would get:\n" + render(new, "", []))
         return
-    pending = st.get("pending", []) + lines
-    if pending:
-        try:
-            # utf-8-sig on a new file: Notepad on older Windows then shows the accents right.
-            with open(path, "a", encoding="utf-8-sig" if not os.path.exists(path) else "utf-8") as f:
-                f.write("\n".join(pending) + "\n")
-            pending = []
-        except OSError:
-            pass   # e.g. open in Excel on another PC: kept, written by the next run
+
     os.makedirs(state_dir, exist_ok=True)
+    if new:
+        with open(ev_path, "a", encoding="utf-8") as f:
+            for e in sorted(new, key=lambda e: e["t"]):
+                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    st["last_run"] = now.isoformat()
+    st["aired_through"] = now.isoformat()
     tmp = st_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"last_run": now.isoformat(), "last_day": last_day, "pending": pending}, f,
-                  ensure_ascii=False, indent=1)
+        json.dump(st, f, ensure_ascii=False, indent=1)
     os.replace(tmp, st_path)
+
+    events = []
+    with open(ev_path, "r", encoding="utf-8") as f:
+        for ln in f:
+            if ln.strip():
+                events.append(json.loads(ln))
+    started = st.get("started", now.isoformat())[:16].replace("T", " ")
+    text = render(events, HISTORY_INTRO.format(days=BACKFILL_DAYS, start=started),
+                  coming_up(found, now))
+    path = os.path.join(state_dir, HISTORY)
+    tmp = path + ".tmp"
+    # utf-8-sig: Notepad on older Windows then shows the accents right.
+    with open(tmp, "w", encoding="utf-8-sig") as f:
+        f.write(text)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        pass   # open in a program that locks it (Excel): the next run writes it
 
 
 def run(data_dir, state_dir, baseline, dry_run):
