@@ -1,8 +1,3 @@
-# Local snapshot state (machine-specific; never commit)
-.adr_change_state/
-changes.log
-*.json
-
-# Python
 __pycache__/
-*.pyc
+adr_changes/
+settings.json

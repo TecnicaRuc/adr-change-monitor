@@ -2,8 +2,9 @@
 """
 ADR "what changed" monitor — standalone, single file.
 
-Self-contained: no third-party packages, no dependency on any other repo. Drop this
-one file next to the playout monitor (e.g. on 10.0.0.10) and run it.
+Self-contained (Python 3.8+, standard library only), so it can be copied to any PC
+that can read ADR's DATA share. install.bat next to it sets it up to run every 15
+minutes in the background, without a window, and to come back after a restart.
 
 ADR's own per-action event log (`Log.DB`, the "Histórico Global" screen's source) is
 dead — nothing writes to it, so it is always empty. This reconstructs the
@@ -22,15 +23,17 @@ the Paradox tables (never writing to them):
 
 READ-ONLY guarantee: the data tables are opened only with open(path, 'rb') (a plain
 byte reader — no BDE, so no `.LCK`/temp files are ever created on the share). All
-snapshots and the change log are written to a LOCAL state directory, never back to the
-ADR server. Safe to point at the live \\10.0.0.3\adr4.
+snapshots and the change log are written to a LOCAL state directory (adr_changes/ next
+to this file by default), never back to the ADR server. Safe to point at the live \\10.0.0.3\adr4.
 
 Usage:
-    python adr_changes.py --baseline     # first run: record a snapshot, no diff
-    python adr_changes.py                # later runs: report changes, update snapshot
-    python adr_changes.py --dry-run      # report changes but DON'T update the snapshot
-    python adr_changes.py --data DIR     # override the data dir (default: DATA_DIR below)
-    python adr_changes.py --state DIR    # override where snapshots are kept
+    python adr_change_monitor.py --baseline   # first run: record a snapshot, no diff
+    python adr_change_monitor.py              # later runs: report changes, update snapshot
+    python adr_change_monitor.py --dry-run    # report changes but DON'T update the snapshot
+    python adr_change_monitor.py --data DIR   # override the data dir (default: DATA_DIR below)
+    python adr_change_monitor.py --state DIR  # override where snapshots are kept
+(--data and --state defaults can also come from settings.json next to this file, which
+install.bat writes.) Exits 1 when none of ADR's tables could be read.
 
 Run it on a schedule (Task Scheduler / cron); each run prints what changed since the
 previous run and appends the same report to <state>/changes.log.
@@ -42,9 +45,13 @@ import json
 import os
 import struct
 import sys
+import traceback
 
 # --- Where ADR's live tables are (same share the playout monitor reads) ------- #
 DATA_DIR = r"\\10.0.0.3\adr4\DATA"
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_STATE = os.path.join(HERE, "adr_changes")
+SETTINGS = os.path.join(HERE, "settings.json")
 
 
 # ============================================================================= #
@@ -239,10 +246,10 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report):
         names, current = read_table(path, cfg["key"])
     except FileNotFoundError:
         report.append(f"[{tbl}] not found at {path} — skipped")
-        return
+        return False
     except Exception as e:
         report.append(f"[{tbl}] read error: {e} — skipped")
-        return
+        return False
 
     ignore = set(cfg["ignore"])
     sigs = {k: row_signature(rec, ignore) for k, rec in current.items()}
@@ -269,6 +276,7 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report):
 
     if not dry_run:
         save_state(state_dir, tbl, snap)
+    return True
 
 
 def diff_session(data_dir, state_dir, baseline, dry_run, report):
@@ -318,8 +326,11 @@ def run(data_dir, state_dir, baseline, dry_run):
               f"data:  {data_dir}"]
 
     active = diff_session(data_dir, state_dir, baseline, dry_run, report)
+    read_ok = 0
     for tbl, cfg in STATE_TABLES.items():
-        diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report)
+        read_ok += diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report)
+    if not read_ok:
+        report.append("ERROR: none of ADR's tables could be read. Can this PC open the data folder?")
 
     body = [ln for ln in report[2:] if ln.strip()]
     only_baseline = all("baseline recorded" in ln for ln in body) if body else True
@@ -331,19 +342,35 @@ def run(data_dir, state_dir, baseline, dry_run):
         report.append("No changes since the last run.")
 
     text = "\n".join(report)
-    print(text)
+    print(text)   # a no-op under pythonw.exe (no console), where changes.log is the output
     if not dry_run:
-        os.makedirs(state_dir, exist_ok=True)
-        with open(os.path.join(state_dir, "changes.log"), "a", encoding="utf-8") as f:
-            f.write(text + "\n\n")
-    return text
+        append_log(state_dir, text)
+    return bool(read_ok)
+
+
+def append_log(state_dir, text):
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "changes.log"), "a", encoding="utf-8") as f:
+        f.write(text + "\n\n")
+
+
+def load_settings():
+    """settings.json next to this file (written by install.bat), or {}."""
+    try:
+        with open(SETTINGS, "r", encoding="utf-8") as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def main():
-    default_state = os.path.join(os.path.expanduser("~"), ".adr_change_state")
+    settings = load_settings()
+    data_dir = settings.get("data") or DATA_DIR
+    state_dir = settings.get("state") or DEFAULT_STATE
     ap = argparse.ArgumentParser(description="Read-only 'what changed' monitor for ADR tables.")
-    ap.add_argument("--data", default=DATA_DIR, help=f"ADR DATA dir (default: {DATA_DIR})")
-    ap.add_argument("--state", default=default_state, help=f"local snapshot dir (default: {default_state})")
+    ap.add_argument("--data", default=data_dir, help=f"ADR DATA dir (default: {data_dir})")
+    ap.add_argument("--state", default=state_dir, help=f"local snapshot dir (default: {state_dir})")
     ap.add_argument("--baseline", action="store_true", help="record a snapshot without diffing")
     ap.add_argument("--dry-run", action="store_true", help="report changes but don't update the snapshot")
     args = ap.parse_args()
@@ -353,7 +380,19 @@ def main():
     except (AttributeError, ValueError):
         pass
 
-    run(args.data, args.state, args.baseline, args.dry_run)
+    try:
+        ok = run(args.data, args.state, args.baseline, args.dry_run)
+    except Exception:
+        # Under the scheduled task there's no console: leave the error in changes.log.
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        text = f"===== ADR change report  {now} =====\nCRASH:\n{traceback.format_exc()}"
+        print(text)
+        try:
+            append_log(args.state, text)
+        except OSError:
+            pass
+        sys.exit(1)
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

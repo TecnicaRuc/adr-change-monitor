@@ -1,0 +1,2 @@
+# install.bat is downloaded as-is from GitHub: keep its CRLF line endings in the repository.
+*.bat -text

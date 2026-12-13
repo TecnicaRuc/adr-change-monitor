@@ -1,91 +1,74 @@
 # ADR change monitor
 
-A read-only "what changed" monitor for the ADR radio-automation database. It runs
-beside the playout monitor (on 10.0.0.10) and answers *what changed in ADR, and who
-did it* — the audit ADR's own "Histórico Global" screen can't give, because its source
-table (`Log.DB`) is dead (nothing writes to it).
+A read-only "what changed" monitor for the ADR 4 radio-automation database: *what changed in
+ADR, and who did it*. ADR's own "Histórico Global" screen can't answer that, because its source
+table (`Log.DB`) is dead: nothing writes to it. Every 15 minutes this monitor compares ADR's
+tables to the previous run and appends what changed to a log. It only reads ADR's files; it
+never writes to them.
 
-Single file, no third-party packages: **`adr_changes.py`**.
+What it reports:
 
-## What it does
+- **Rows added / removed / changed** in Alinhamentos, Linha Alinhamento, Playlist, Musica1,
+  Jingles, Spots, GSpots and Config, with the exact fields that changed.
+- **Who did it**, directly, for the scheduling tables (Alinhamentos, Linha Alinhamento and
+  Playlist carry a `Utilizador` column).
+- **Logins and logouts**, from `Historico Utilizadores.DB` (a live session log: who, when in,
+  when out, which program).
+- For library and spot edits (no user column), **who was logged in during the window**, so the
+  change can be attributed by correlation.
 
-On each run it compares the ADR tables to the previous run and reports:
+The `LastDateTime` play stamp is ignored, so a track merely airing is never reported as an edit
+(the [ADR play monitor](https://github.com/TecnicaRuc/adr-play-monitor) logs those).
 
-- **Rows ADDED / REMOVED / CHANGED** in: Alinhamentos, Linha Alinhamento, Playlist,
-  Musica1, Jingles, Spots, GSpots, Config — with the exact fields that changed.
-- **Who did it**, directly, for the scheduling tables (Alinhamentos / Linha Alinhamento
-  / Playlist carry a `Utilizador` column).
-- **Logins / logouts** from `Historico Utilizadores.DB` (a live login-session log:
-  who, when in, when out, which program).
-- For library/spots edits (no user column), it lists **who was logged in during the
-  window**, so the change can be attributed by correlation.
+ADR's tables are opened only with a plain byte reader (no BDE), so no `.LCK` or temp files are
+ever created on `\\10.0.0.3`. Snapshots and the log stay on the PC running the monitor.
 
-The `LastDateTime` play-stamp is ignored, so a track merely airing is never reported as
-an edit.
+## Install (any Windows PC that can open `\\10.0.0.3\adr4\DATA`)
 
-## Read-only guarantee
-
-The ADR tables are opened only with `open(path, 'rb')` — a plain byte reader, **no BDE**,
-so no `.LCK` or temp files are ever created on `\\10.0.0.3`. Every snapshot and the
-change log are written to a **local** state folder (`~/.adr_change_state` by default),
-never back to the station. Safe to point at the live server.
-
-## Requirements
-
-- Python 3 (same interpreter the playout monitor uses).
-- Network **read** access to `\\10.0.0.3\adr4\DATA` (the share the playout monitor
-  already reads). The data path is the `DATA_DIR` constant at the top of the script —
-  edit it only if the path differs on this machine.
-
-## First run (create the baseline)
+Logged on as the user that is normally logged on there, open **PowerShell** and run:
 
 ```powershell
-py "C:\Scripts\playout-monitor\adr_changes.py" --baseline
+iwr https://raw.githubusercontent.com/TecnicaRuc/adr-change-monitor/main/install.bat -OutFile $env:TEMP\adrchg_install.bat; & $env:TEMP\adrchg_install.bat
 ```
 
-This records the starting snapshot without reporting anything. Every later run reports
-the changes since the previous run.
+or, in **cmd** (Windows 10 and later):
 
-## Scheduling (Windows Task Scheduler)
-
-Run it every 15 minutes. Edit the path, then:
-
-```powershell
-$script = "C:\Scripts\playout-monitor\adr_changes.py"   # <-- the real path on this machine
-schtasks /Create /TN "ADR Change Monitor" /SC MINUTE /MO 15 /RL LIMITED /F /TR "py `"$script`""
+```bat
+curl -L -o %TEMP%\adrchg_install.bat https://raw.githubusercontent.com/TecnicaRuc/adr-change-monitor/main/install.bat && %TEMP%\adrchg_install.bat
 ```
 
-**Account note (important):** the task must run under an account that can reach
-`\\10.0.0.3\adr4` — normally the same user/account the playout monitor runs as, **not
-`SYSTEM`** (the machine account usually can't read that share). By default the command
-above creates the task for the current user and runs it while that user is logged on.
-To run it whether or not anyone is logged in, add that account's credentials:
+(Or copy this repository to the PC and double-click `install.bat`.) It:
 
-```powershell
-schtasks /Create /TN "ADR Change Monitor" /SC MINUTE /MO 15 /RL LIMITED /F `
-  /RU "DOMAIN\user" /RP "password" /TR "py `"$script`""
+1. finds Python 3.8+, or installs Python from python.org for that user only;
+2. copies the monitor to `C:\ADR_Change_Monitor`, checks that ADR's database can be read, and
+   records the first snapshot (the baseline);
+3. creates the Task Scheduler task **ADR Change Monitor**, which runs the monitor every 15
+   minutes without a window whenever that user is logged on, so it's back after a restart.
+
+Run `install.bat` again to update; `install.bat uninstall` removes the task (the log stays).
+
+A shorter interval sharpens the "who was logged in" attribution for library and spot edits; a
+longer one keeps the log lighter. To change it, `set ADRCHG_EVERY=30` before running
+`install.bat` (`ADRCHG_DEST` and `ADRCHG_DATA` change the install folder and ADR's data folder).
+
+## Output
+
+`C:\ADR_Change_Monitor\adr_changes\`:
+
+- `changes.log`: one report per run (changes, logins/logouts, who was logged in, read errors)
+- `*.json`: the last snapshot of each table; deleting them makes the next run start a new
+  baseline
+
+To see what changed since the last run, without waiting for it and without updating the
+snapshot:
+
+```
+python C:\ADR_Change_Monitor\adr_change_monitor.py --dry-run
 ```
 
-Interval trade-off: a **shorter** interval sharpens the "who was logged in" attribution
-for library/spots edits (fewer users overlap a short window); a **longer** one keeps the
-log lighter. 15 minutes is a reasonable balance; hourly is fine if edits are infrequent.
-
-## Reading the output
-
-Each run prints its report and appends the same text to:
-
-```
-%USERPROFILE%\.adr_change_state\changes.log
-```
-
-(`C:\Users\<account>\.adr_change_state\` — on the account the task runs as.) The `.json`
-files beside it are the snapshots; deleting them just forces the next run to re-baseline.
-
-## Options
-
-| Flag          | Meaning                                                        |
-|---------------|---------------------------------------------------------------|
-| `--baseline`  | record a snapshot without diffing (use once, on first run)    |
-| `--dry-run`   | report changes but **don't** update the snapshot              |
-| `--data DIR`  | override the ADR data dir (default: the `DATA_DIR` constant)  |
-| `--state DIR` | override the local snapshot folder (default `~/.adr_change_state`) |
+| Flag          | Meaning                                                              |
+|---------------|----------------------------------------------------------------------|
+| `--baseline`  | record a snapshot without diffing                                    |
+| `--dry-run`   | report changes but don't update the snapshot or the log              |
+| `--data DIR`  | ADR's data folder (default: `settings.json`, else `\\10.0.0.3\adr4\DATA`) |
+| `--state DIR` | snapshot and log folder (default: `settings.json`, else `adr_changes\` next to the script) |
