@@ -25,7 +25,7 @@ the Paradox tables (never writing to them):
                      the report lists who was logged in during the window.
   4. Failed files -- `Ficheiros com Erros.DB`, ADR's list of files it couldn't play, each
                      with its own time.
-All 30 tables in DATA are watched (STATE_TABLES); Utilizador.DB's Password is dropped
+All 30 tables in DATA are watched and decoded (STATE_TABLES); Utilizador.DB's Password is dropped
 on reading, never stored.
 
 READ-ONLY guarantee: the data tables are opened only with open(path, 'rb') (a plain
@@ -100,7 +100,12 @@ def parse(path):
         fsize = data[desc_off + i * 2 + 1]
         fields.append([ftype, fsize, None])
 
-    idx = data.find(b'\x00\x01\x00\x02\x00\x03\x00', 0x80)
+    # The names end where the field numbers start (1, 2, 3... as 16-bit little-endian).
+    if num_fields >= 3:
+        idx = data.find(b'\x00\x01\x00\x02\x00\x03\x00', 0x80)
+    else:   # too short a sequence to search from the front: take the last one in the header
+        seq = b''.join(struct.pack('<H', i) for i in range(1, num_fields + 1))
+        idx = data.rfind(b'\x00' + seq, 0x80, header_size)
     if idx == -1:
         raise ValueError(f"Could not locate the field-name block in {path}. "
                          f"The Paradox file format may differ from the expected one.")
@@ -186,10 +191,9 @@ STATE_TABLES = {
     "SpotsEst.DB":          {"key": "Id", "label": ["PRODUTO", "Hora"],                 "ignore": []},
     "Compressao.DB":        {"key": "Id", "label": ["Nome 1", "Nome 2"],                "ignore": []},
     "Log.DB":               {"key": "Id", "label": ["Utilizador", "NomeFich"],          "ignore": []},
-    # Their layout isn't one this reader decodes: only "the file changed" can be told.
-    "Estilos.DB":           {"key": "Id", "label": [], "ignore": [], "opaque": True},
-    "SpotsTipo.DB":         {"key": "Id", "label": [], "ignore": [], "opaque": True},
-    "TIPO ALINHAMENTO.DB":  {"key": "Id", "label": [], "ignore": [], "opaque": True},
+    "Estilos.DB":           {"key": "ID", "label": ["Estilo"],                          "ignore": []},
+    "SpotsTipo.DB":         {"key": "Tipo", "label": ["Tipo"],                          "ignore": []},
+    "TIPO ALINHAMENTO.DB":  {"key": "Tipo", "label": ["Nome"],                          "ignore": []},
 }
 FAILED_FILES = "Ficheiros com Erros.DB"   # append-only, each row with its own date and time
 SESSION_TABLE = "Historico Utilizadores.DB"
@@ -286,8 +290,6 @@ def save_state(state_dir, tbl, data):
 
 def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, found):
     path = os.path.join(data_dir, tbl)
-    if cfg.get("opaque"):
-        return diff_opaque(path, state_dir, tbl, baseline, dry_run, report, found)
     try:
         names, current = read_table(path, cfg["key"])
         for rec in current.values():
@@ -306,6 +308,8 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, f
     snap = {"sigs": sigs, "rows": current}
 
     prev = None if baseline else load_state(state_dir, tbl)
+    if prev is not None and "sigs" not in prev:   # a checksum-only snapshot from an older version
+        prev = None
     if prev is None:
         report.append(f"[{tbl}] baseline recorded ({len(current)} rows)")
         found.setdefault("baselined", set()).add(tbl)
@@ -331,28 +335,6 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, f
                          changed_fields(prev_rows.get(k, {}), current[k], ignore)) for k in changed],
             "prev_rows": prev_rows, "rows": current}
 
-    if not dry_run:
-        save_state(state_dir, tbl, snap)
-    return True
-
-
-def diff_opaque(path, state_dir, tbl, baseline, dry_run, report, found):
-    """A table this reader can't decode: compare the file's checksum only."""
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError as e:
-        report.append(f"[{tbl}] read error: {e} — skipped")
-        return False
-    snap = {"sum": hashlib.sha1(data).hexdigest(), "size": len(data)}
-    prev = None if baseline else load_state(state_dir, tbl)
-    if prev is None:
-        report.append(f"[{tbl}] baseline recorded (contents not decodable: file checksum only)")
-    elif prev.get("sum") != snap["sum"]:
-        report.append(f"[{tbl}]  file changed ({prev.get('size')} -> {len(data)} bytes; "
-                      "contents not decodable)")
-        found[tbl] = {"added": [], "removed": [], "changed": [], "opaque": True,
-                      "prev_rows": {}, "rows": {}}
     if not dry_run:
         save_state(state_dir, tbl, snap)
     return True
@@ -744,9 +726,6 @@ def edit_events(found, candidates):
             continue
         name = NAMES.get(tbl, tbl)
         src[0] = tbl
-        if f.get("opaque"):
-            add((candidates, f"{name}: changed (this table's contents can't be decoded)", []))
-            continue
         for action, recs in (("added", f["added"]), ("removed", f["removed"])):
             if len(recs) > GROUP_OVER:
                 more = [item_text(tbl, r) for r in recs[:MAX_ITEMS]]

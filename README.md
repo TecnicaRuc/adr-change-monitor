@@ -21,10 +21,9 @@ What it reports, from every table in ADR's `DATA` folder (30 of them):
 - **Switches between automatic and manual mode** (`Automatico` in `Config.DB`), within a
   minute: when someone took over, and when ADR went back to running itself.
 - **Everything else**: the music library, programs and replays (`Rm.DB`), jingles, spots and
-  the ad grid, news, hour signals, settings, users and their permissions. Library and spot
+  the ad grid, spot types, music styles, alignment types, news, hour signals, settings, users
+  and their permissions. Library and spot
   edits record no user, so they name **who was logged in** at the time.
-- Three small tables (`Estilos`, `SpotsTipo`, `TIPO ALINHAMENTO`) use a layout this reader
-  can't decode: for those it can only say that they changed.
 
 `Utilizador.DB`'s `Password` column is never read into the snapshots or logs.
 
