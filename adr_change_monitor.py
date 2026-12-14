@@ -21,8 +21,12 @@ the Paradox tables (never writing to them):
                      who, when-in, when-out, which program) for new logins and logouts.
   3. Attribution  -- the scheduling tables (Alinhamentos, Linha Alinhamento, Playlist)
                      carry a `Utilizador` column, so their changes name the user
-                     directly. For tables without one (Musica1, Spots, Jingles, GSpots)
+                     directly. For tables without one (Musica1, Rm, Spots, Jingles, ...)
                      the report lists who was logged in during the window.
+  4. Failed files -- `Ficheiros com Erros.DB`, ADR's list of files it couldn't play, each
+                     with its own time.
+All 30 tables in DATA are watched (STATE_TABLES); Utilizador.DB's Password is dropped
+on reading, never stored.
 
 READ-ONLY guarantee: the data tables are opened only with open(path, 'rb') (a plain
 byte reader — no BDE, so no `.LCK`/temp files are ever created on the share). All
@@ -162,7 +166,32 @@ STATE_TABLES = {
     "Spots.DB":             {"key": "Id", "label": ["Interprete", "Tema"],              "ignore": ["LastDateTime"]},
     "GSpots.DB":            {"key": "ID", "label": ["ANUNCIANTE", "PRODUTO", "N_SPOT"], "ignore": []},
     "Config.DB":            {"key": "Id", "label": [],                                  "ignore": []},
+    # Everything else in ADR's DATA folder. key "*": no unique column, rows are matched whole.
+    # drop: never read into snapshots or logs (they sit in a shared folder).
+    "Rm.DB":                {"key": "Id", "label": ["Interprete", "Tema"],              "ignore": ["LastDateTime"]},
+    "Ficheiros com Erros.DB": {"key": "Id", "label": ["Fich"],                         "ignore": []},
+    "Auto.DB":              {"key": "*",  "label": ["Nome ficheiro"],                   "ignore": []},
+    "Utilizador.DB":        {"key": "Id", "label": ["Nome"], "ignore": [], "drop": ["Password"]},
+    "Programas.DB":         {"key": "Id", "label": ["Nome"],                            "ignore": []},
+    "Noticias.DB":          {"key": "ID", "label": ["Hora"],                            "ignore": []},
+    "Jingles para Noticias.DB":  {"key": "Id", "label": ["Nome"],                       "ignore": []},
+    "Jingles para Programas.DB": {"key": "Id", "label": ["Nome"],                       "ignore": []},
+    "Jingles para Spots.DB":     {"key": "Id", "label": ["Nome"],                       "ignore": []},
+    "GSpotsGrelha.db":      {"key": "Id", "label": ["DiaSemana", "Tipo", "Spot"],       "ignore": []},
+    "Sinal Horario.DB":     {"key": "Hora", "label": ["Hora", "Nome"],                  "ignore": []},
+    "Estilos para Programas.DB": {"key": "Id", "label": ["Estilo"],                     "ignore": []},
+    "Playlist para Programas.DB": {"key": "Id", "label": ["Estilo"],                    "ignore": []},
+    "Favoritos.DB":         {"key": "Id", "label": ["Nome"],                            "ignore": []},
+    "MUSICA2.DB":           {"key": "Id", "label": ["Interprete", "Tema"],              "ignore": ["LastDateTime"]},
+    "SpotsEst.DB":          {"key": "Id", "label": ["PRODUTO", "Hora"],                 "ignore": []},
+    "Compressao.DB":        {"key": "Id", "label": ["Nome 1", "Nome 2"],                "ignore": []},
+    "Log.DB":               {"key": "Id", "label": ["Utilizador", "NomeFich"],          "ignore": []},
+    # Their layout isn't one this reader decodes: only "the file changed" can be told.
+    "Estilos.DB":           {"key": "Id", "label": [], "ignore": [], "opaque": True},
+    "SpotsTipo.DB":         {"key": "Id", "label": [], "ignore": [], "opaque": True},
+    "TIPO ALINHAMENTO.DB":  {"key": "Id", "label": [], "ignore": [], "opaque": True},
 }
+FAILED_FILES = "Ficheiros com Erros.DB"   # append-only, each row with its own date and time
 SESSION_TABLE = "Historico Utilizadores.DB"
 USER_COLS = ("Utilizador",)
 
@@ -192,10 +221,19 @@ def read_table(path, key_col):
     """Return (names, {key: {col: value}}). Raises on a read/parse problem."""
     fields, rows, _ = parse(path)
     names = [f[2] for f in fields]
+    out = {}
+    if key_col == "*":   # no unique column: a row is its content (+ a count for repeats)
+        for r in rows:
+            rec = dict(zip(names, r))
+            k = hashlib.sha1(json.dumps(r, default=str).encode("utf-8")).hexdigest()[:16]
+            n = 1
+            while f"{k}#{n}" in out:
+                n += 1
+            out[f"{k}#{n}"] = rec
+        return names, out
     if key_col not in names:
         key_col = names[0]
     ki = names.index(key_col)
-    out = {}
     for r in rows:
         rec = dict(zip(names, r))
         out[str(r[ki])] = rec
@@ -248,8 +286,13 @@ def save_state(state_dir, tbl, data):
 
 def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, found):
     path = os.path.join(data_dir, tbl)
+    if cfg.get("opaque"):
+        return diff_opaque(path, state_dir, tbl, baseline, dry_run, report, found)
     try:
         names, current = read_table(path, cfg["key"])
+        for rec in current.values():
+            for c in cfg.get("drop", ()):
+                rec.pop(c, None)
     except FileNotFoundError:
         report.append(f"[{tbl}] not found at {path} — skipped")
         return False
@@ -265,6 +308,7 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, f
     prev = None if baseline else load_state(state_dir, tbl)
     if prev is None:
         report.append(f"[{tbl}] baseline recorded ({len(current)} rows)")
+        found.setdefault("baselined", set()).add(tbl)
     else:
         prev_sigs, prev_rows = prev.get("sigs", {}), prev.get("rows", {})
         added = [k for k in sigs if k not in prev_sigs]
@@ -287,6 +331,28 @@ def diff_state_table(data_dir, state_dir, tbl, cfg, baseline, dry_run, report, f
                          changed_fields(prev_rows.get(k, {}), current[k], ignore)) for k in changed],
             "prev_rows": prev_rows, "rows": current}
 
+    if not dry_run:
+        save_state(state_dir, tbl, snap)
+    return True
+
+
+def diff_opaque(path, state_dir, tbl, baseline, dry_run, report, found):
+    """A table this reader can't decode: compare the file's checksum only."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        report.append(f"[{tbl}] read error: {e} — skipped")
+        return False
+    snap = {"sum": hashlib.sha1(data).hexdigest(), "size": len(data)}
+    prev = None if baseline else load_state(state_dir, tbl)
+    if prev is None:
+        report.append(f"[{tbl}] baseline recorded (contents not decodable: file checksum only)")
+    elif prev.get("sum") != snap["sum"]:
+        report.append(f"[{tbl}]  file changed ({prev.get('size')} -> {len(data)} bytes; "
+                      "contents not decodable)")
+        found[tbl] = {"added": [], "removed": [], "changed": [], "opaque": True,
+                      "prev_rows": {}, "rows": {}}
     if not dry_run:
         save_state(state_dir, tbl, snap)
     return True
@@ -347,7 +413,8 @@ EVENTS = "events.jsonl"
 HISTORY_STATE = "history_state.json"   # last check, when the history was started
 SEEN = "seen.json"                     # each table file's checksum, as last processed
 INTERVAL = 60                          # seconds between checks
-FAST_TABLES = ("Alinhamentos.DB", "Linha Alinhamento.DB", "Playlist.DB")   # ~650 KB
+FAST_TABLES = ("Alinhamentos.DB", "Linha Alinhamento.DB", "Playlist.DB",   # ~650 KB
+               "Config.DB")   # 4 KB: holds the automatic/manual mode switch
 SLOW_EVERY = 5                         # the other tables (~3.2 MB): every 5th check
 EXACT_GAP = datetime.timedelta(seconds=90)   # checks further apart: give a window instead
 BACKFILL_DAYS = 90                     # new history: logins this far back
@@ -363,7 +430,28 @@ NAMES = {
     "Spots.DB": "Spot",
     "GSpots.DB": "Gestão de spots",
     "Config.DB": "Configuração",
+    "Rm.DB": "Programas/replays (Rm)",
+    "Auto.DB": "Auto",
+    "Utilizador.DB": "Utilizadores",
+    "Programas.DB": "Programas",
+    "Noticias.DB": "Notícias",
+    "Jingles para Noticias.DB": "Jingles para notícias",
+    "Jingles para Programas.DB": "Jingles para programas",
+    "Jingles para Spots.DB": "Jingles para spots",
+    "GSpotsGrelha.db": "Grelha de spots",
+    "Sinal Horario.DB": "Sinal horário",
+    "Estilos para Programas.DB": "Estilos para programas",
+    "Playlist para Programas.DB": "Playlist para programas",
+    "Favoritos.DB": "Favoritos",
+    "MUSICA2.DB": "Música 2",
+    "SpotsEst.DB": "SpotsEst",
+    "Compressao.DB": "Compressão",
+    "Log.DB": "Log",
+    "Estilos.DB": "Estilos",
+    "SpotsTipo.DB": "Tipos de spot",
+    "TIPO ALINHAMENTO.DB": "Tipos de alinhamento",
 }
+GROUP_OVER = 5                          # more adds/removes than this in one table: one line
 HISTORY_INTRO = """\
 ADR history: logins, logouts and every change to ADR, with who did it, oldest first.
 ADR doesn't record when an edit was made, so the monitor compares ADR's tables: the
@@ -542,7 +630,16 @@ def item_text(tbl, rec):
         who = " - ".join(p for p in (_g(rec, "ANUNCIANTE"), _g(rec, "PRODUTO")) if p)
         return _join(f'"{who}"', f"spot {_g(rec, 'N_SPOT')}" if _g(rec, "N_SPOT") else "",
                      f"({_g(rec, 'NOME_FICH')})" if _g(rec, "NOME_FICH") else "")
-    return "ADR settings"
+    if tbl == "Config.DB":
+        return "ADR settings"
+    if tbl in ("Rm.DB", "MUSICA2.DB"):
+        name = " - ".join(p for p in (_g(rec, "Interprete"), _g(rec, "Tema")) if p)
+        return f'"{name or _g(rec, "Nome ficheiro")}"'
+    if tbl == "Utilizador.DB":
+        return f'user "{_g(rec, "Nome") or _g(rec, "Utilizador")}"'
+    label = " - ".join(v for v in (_g(rec, c) for c in STATE_TABLES.get(tbl, {}).get("label", []))
+                       if v)
+    return f'"{label}"' if label else f"row {_g(rec, next(iter(rec), ''))}".strip()
 
 
 def edit_events(found, candidates):
@@ -551,8 +648,8 @@ def edit_events(found, candidates):
     out = []
     src = ["Alinhamentos.DB"]
 
-    def add(ev):
-        out.append((src[0],) + ev)
+    def add(ev, at=None):   # at: the event's own time, when the row has one
+        out.append((src[0],) + ev + (at,))
     a = found.get("Alinhamentos.DB", {"added": [], "removed": [], "changed": []})
     added_ids = {_g(r, "Id") for r in a["added"]}
     removed_ids = {_g(r, "Id") for r in a["removed"]}
@@ -633,18 +730,39 @@ def edit_events(found, candidates):
             add((str(new.get("Utilizador", "")).strip() or candidates,
                         f"Playlist: changed {item_text('Playlist.DB', new)}: {field_changes(d)}", []))
 
-    # Library, jingles, spots, settings.
-    for tbl in ("Musica1.DB", "Jingles.DB", "Spots.DB", "GSpots.DB", "Config.DB"):
+    # ADR's failed-files list: new entries are in update_history (failed_events).
+    f = found.get(FAILED_FILES)
+    if f:
+        src[0] = FAILED_FILES
+        if f["removed"]:
+            add((candidates, f"cleared {len(f['removed'])} entries from the failed-files list", []))
+
+    # Everything else: the library, jingles, spots, settings, users, ...
+    for tbl in STATE_TABLES:
         f = found.get(tbl)
-        if not f:
+        if not f or tbl in ("Alinhamentos.DB", "Linha Alinhamento.DB", "Playlist.DB", FAILED_FILES):
             continue
-        name = NAMES[tbl]
+        name = NAMES.get(tbl, tbl)
         src[0] = tbl
-        for rec in f["added"]:
-            add((candidates, f"{name}: added {item_text(tbl, rec)}", []))
-        for rec in f["removed"]:
-            add((candidates, f"{name}: removed {item_text(tbl, rec)}", []))
+        if f.get("opaque"):
+            add((candidates, f"{name}: changed (this table's contents can't be decoded)", []))
+            continue
+        for action, recs in (("added", f["added"]), ("removed", f["removed"])):
+            if len(recs) > GROUP_OVER:
+                more = [item_text(tbl, r) for r in recs[:MAX_ITEMS]]
+                if len(recs) > MAX_ITEMS:
+                    more.append(f"+{len(recs) - MAX_ITEMS} more")
+                add((candidates, f"{name}: {action} {len(recs)} entries", more))
+            else:
+                for rec in recs:
+                    add((candidates, f"{name}: {action} {item_text(tbl, rec)}", []))
         for old, new, d in f["changed"]:
+            if tbl == "Config.DB" and any(c == "Automatico" for c, _, _ in d):
+                auto = new.get("Automatico")
+                add((candidates, f"switched ADR to {'AUTOMATIC' if auto else 'MANUAL'} mode", []))
+                d = [x for x in d if x[0] != "Automatico"]
+                if not d:
+                    continue
             add((candidates, f"{name}: changed {item_text(tbl, new)}: {field_changes(d)}", []))
     return out
 
@@ -712,6 +830,44 @@ def render(events, intro, tail):
     return "\n".join(lines + tail) + "\n"
 
 
+BURST_GAP = datetime.timedelta(minutes=2)   # failures closer than this: one burst
+BURST_MIN = 4                                # bursts of this many or more: one line
+
+
+def failed_events(recs):
+    """Events for failed-files entries. A burst (ADR failing file after file, e.g. when it
+    can't reach its music folder) becomes one line with the files that failed most."""
+    rows = sorted(((_dt(r, "Date", "Time"), _g(r, "Fich")) for r in recs), key=lambda x: x[0] or 0)
+    rows = [x for x in rows if x[0]]
+    groups, cur = [], []
+    for t, fich in rows:
+        if cur and t - cur[-1][0] > BURST_GAP:
+            groups.append(cur)
+            cur = []
+        cur.append((t, fich))
+    if cur:
+        groups.append(cur)
+    out = []
+    for g in groups:
+        if len(g) < BURST_MIN:
+            out += [event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {fich}") for t, fich in g]
+            continue
+        first, last = g[0][0], g[-1][0]
+        counts = {}
+        for _, fich in g:
+            counts[fich] = counts.get(fich, 0) + 1
+        top = sorted(counts.items(), key=lambda kv: -kv[1])
+        more = [f"{n:>6}x  {fich}" for fich, n in top[:MAX_ITEMS]]
+        if len(top) > MAX_ITEMS:
+            more.append(f"{'':>7}  +{len(top) - MAX_ITEMS} other files")
+        out.append(event(first, f"{first:%H:%M}-{last:%H:%M}", "ADR",
+                         f"couldn't play {len(g)} times ({len(counts)} different files), "
+                         f"{first:%H:%M:%S} to "
+                         + (f"{last:%H:%M:%S}" if last.date() == first.date() else f"{last:%Y-%m-%d %H:%M:%S}"),
+                         more))
+    return out
+
+
 def mtime_dt(mtimes, tbl):
     m = (mtimes or {}).get(tbl)
     return datetime.datetime.fromtimestamp(m).replace(microsecond=0) if m else None
@@ -738,7 +894,17 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
     # Edits: dated by the save time of the table they're in. If the checks were too far
     # apart (the monitor wasn't running), more saves may hide behind that one: a window.
     # `starts`: when each table was checked before (None: its time is exact).
-    for tbl, w, text, more in edit_events(found, None):
+    # ADR's failed-files list: each entry has its own time. First read: its last BACKFILL_DAYS.
+    if FAILED_FILES in found.get("baselined", ()):
+        since = now - datetime.timedelta(days=BACKFILL_DAYS)
+        new += failed_events([r for r in found.get("rows", {}).get(FAILED_FILES, {}).values()
+                              if (_dt(r, "Date", "Time") or since) > since])
+    elif found.get(FAILED_FILES):
+        new += failed_events(found[FAILED_FILES]["added"])
+    for tbl, w, text, more, at in edit_events(found, None):
+        if at:   # the row says when
+            new.append(event(at, f"{at:%H:%M:%S}", w, text, more))
+            continue
         saved = mtime_dt(mtimes, tbl) or now
         start = (starts or {}).get(tbl, prev_run)
         if start is not None and (start >= saved or saved - start <= EXACT_GAP):
@@ -863,7 +1029,10 @@ def table_sums(data_dir, tables=ALL_TABLES):
     for tbl in tables:
         try:
             with open(os.path.join(data_dir, tbl), "rb") as f:
-                out[tbl] = hashlib.sha1(f.read()).hexdigest()
+                # The failed-files list (4.5 MB) only grows: its header (row count) says
+                # when; the whole file is read only then.
+                data = f.read(2048) if tbl == FAILED_FILES else f.read()
+                out[tbl] = hashlib.sha1(data).hexdigest()
         except OSError:
             pass
     return out

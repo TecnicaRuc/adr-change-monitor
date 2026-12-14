@@ -10,16 +10,23 @@ minutes) and records each change, dated by when it saw it, with who did it. It o
 open, and Windows only updates that time when a file is closed. `Jingles.DB` says it was last
 modified days ago while ADR stamps it at every jingle.)
 
-What it reports:
+What it reports, from every table in ADR's `DATA` folder (30 of them):
 
-- **Rows added / removed / changed** in Alinhamentos, Linha Alinhamento, Playlist, Musica1,
-  Jingles, Spots, GSpots and Config, with the exact fields that changed.
-- **Who did it**, directly, for the scheduling tables (Alinhamentos, Linha Alinhamento and
-  Playlist carry a `Utilizador` column).
-- **Logins and logouts**, from `Historico Utilizadores.DB` (a live session log: who, when in,
-  when out, which program).
-- For library and spot edits (no user column), **who was logged in during the window**, so the
-  change can be attributed by correlation.
+- **Programming**: alignments programmed, removed or changed, with their items and who did it
+  (Alinhamentos, Linha Alinhamento and Playlist record the user).
+- **Logins and logouts**, from `Historico Utilizadores.DB`, at their exact times.
+- **Files ADR couldn't play**, from its failed-files list (`Ficheiros com Erros.DB`), at their
+  exact times. When ADR fails file after file (e.g. it can't reach its music folder), the
+  burst is one line with the files that failed most.
+- **Switches between automatic and manual mode** (`Automatico` in `Config.DB`), within a
+  minute: when someone took over, and when ADR went back to running itself.
+- **Everything else**: the music library, programs and replays (`Rm.DB`), jingles, spots and
+  the ad grid, news, hour signals, settings, users and their permissions. Library and spot
+  edits record no user, so they name **who was logged in** at the time.
+- Three small tables (`Estilos`, `SpotsTipo`, `TIPO ALINHAMENTO`) use a layout this reader
+  can't decode: for those it can only say that they changed.
+
+`Utilizador.DB`'s `Password` column is never read into the snapshots or logs.
 
 The `LastDateTime` play stamp is ignored, so a track merely airing is never reported as an edit
 (the [ADR play monitor](https://github.com/TecnicaRuc/adr-play-monitor) logs those).
@@ -54,8 +61,9 @@ curl -L -o %TEMP%\adrchg_install.bat https://raw.githubusercontent.com/TecnicaRu
 Run `install.bat` again to update; `install.bat uninstall` removes the task and stops the
 monitor (the logs stay).
 
-Network use is light: the alignment tables (about 650 KB) every minute and the other tables
-(about 3.2 MB) every 5 minutes, about 1.8 GB a day (the play monitor reads about 5 GB a day).
+Network use is light: the alignment tables and settings (about 650 KB) every minute and the other tables
+(about 4 MB) every 5 minutes, about 2 GB a day (the play monitor reads about 5 GB a day). The
+4.5 MB failed-files list only grows, so only its header is checked until it does.
 To change it, `set ADRCHG_EVERY=120` (seconds between alignment checks; the rest is 5 times
 that) before running `install.bat`; `ADRCHG_DEST` and `ADRCHG_DATA` change the install folder
 and ADR's data folder.
@@ -92,8 +100,8 @@ and ADR's data folder.
   ADR didn't record who made the edit, and that is who was logged in at the time.
   `(nobody logged in)` usually means ADR itself; `ADR` marks it clearing an alignment that
   already aired (its `ApagaAlinhamento` setting).
-- A new `history.txt` starts with the last 90 days of logins and logouts from ADR's own
-  session history; changes are tracked from that day on. Earlier changes can't be recovered:
+- A new `history.txt` starts with the last 90 days of logins, logouts and failed files from
+  ADR's own records; changes are tracked from that day on. Earlier changes can't be recovered:
   ADR doesn't keep them.
 - ADR leaves many sessions without a logout (crashes). One of those counts as ended at that
   user's next login, and after 24 hours at most.
