@@ -20,6 +20,10 @@ What it reports, from every table in ADR's `DATA` folder (30 of them):
   burst is one line with the files that failed most.
 - **Switches between automatic and manual mode** (`Automatico` in `Config.DB`), within a
   minute: when someone took over, and when ADR went back to running itself.
+- **Whether each slot actually aired**: replays, programs and the hourly ad breaks. ADR stamps
+  a play time only on music and jingles, so for every slot on air the monitor reads the
+  last-access time of its MP3s on the playout PC (`\\10.0.0.3\radio`, ADR's `C:\RADIO`) and
+  gives it one line: played, couldn't play, skipped or didn't air (see below).
 - **Everything else**: the music library, programs and replays (`Rm.DB`), jingles, spots and
   the ad grid, spot types, music styles, alignment types, news, hour signals, settings, users
   and their permissions. Library and spot
@@ -60,7 +64,8 @@ curl -L -o %TEMP%\adrchg_install.bat https://raw.githubusercontent.com/TecnicaRu
 Run `install.bat` again to update; `install.bat uninstall` removes the task and stops the
 monitor (the logs stay).
 
-Network use is light: the alignment tables and settings (about 650 KB) every minute and the other tables
+Network use is light: the alignment tables and settings (about 650 KB) every minute, the
+last-access time of the files of the slot on air (a few hundred bytes each) and the other tables
 (about 4 MB) every 5 minutes, about 2 GB a day (the play monitor reads about 5 GB a day). The
 4.5 MB failed-files list only grows, so only its header is checked until it does.
 To change it, `set ADRCHG_EVERY=120` (seconds between alignment checks; the rest is 5 times
@@ -91,6 +96,33 @@ and ADR's data folder.
 14:15-14:20         Joana?                   Música: changed "Artist - Song": Estilo: Pop -> Rock
 ```
 
+Slots on air get one line each, when they're over (or as soon as all their replay and ad files
+have been opened):
+
+```
+00:00:00            ADR                      played "Pub das 00:00:00": opened 00:00:00
+                    opened 00:00:00  R_212 - 40ANS_RDP.MP3
+10:03:46            ADR                      played "A_ORIGAMI 1" (10:00 slot): opened 10:03:46
+                    opened 10:03:46  00 - VOZ_RUC_REPOSICAO_DE_PROGRAMA.MP3
+                    opened 10:03:51  REPLAY - ORIGAMI_TER_01MAI_2012_17H.MP3
+12:01               ADR                      skipped "A_ORIGAMI 2" (12:00 slot)? taken at about 12:01, but none of its files was opened
+14:00               ADR                      didn't air "A_ORIGAMI 3" (14:00 slot): never taken, no file opened
+```
+
+- **played**: every replay, program or ad file of the slot (in `AUTO_E_REPLAYS`, `RMS`,
+  `SPOTS`) was opened; for a slot of only jingles, every file. `played part of` lists the ones
+  that weren't.
+- **couldn't play**: one of its files is in ADR's failed-files list.
+- **skipped?**: ADR took the slot (its playlist row went, or the ad break's start time was
+  set), but opened none of its files.
+- **didn't air**: ADR never took it, e.g. it was in manual mode.
+- The times are the files' last-access times, which Windows sets when ADR opens a file. For a
+  file of a few seconds that's in effect when it finished. Someone browsing the share also
+  sets them: a file opened over the network (it shows in the server's open files, with the
+  user) is listed as `by RUC over the network: not ADR` and doesn't count.
+- Only slots seen in the playlist before they aired are checked: a slot that aired while the
+  monitor wasn't running gets no line.
+
 - An alignment change's time is when the monitor saw it, within a minute. Library, jingle,
   spot and settings changes are checked every 5 minutes, so they show the window they
   happened in, e.g. `14:15-14:20`; so do changes made while the monitor wasn't running.
@@ -119,5 +151,6 @@ python C:\ADR_Change_Monitor\adr_change_monitor.py --dry-run
 | `--interval`  | seconds between alignment checks with `run` (default 60; the rest: 5x) |
 | `--baseline`  | record a snapshot without diffing                                    |
 | `--dry-run`   | compare every table with its snapshot, report, change nothing        |
+| `--media DIR` | ADR's MP3 folders (default: `settings.json`, else `\\10.0.0.3\radio`) |
 | `--data DIR`  | ADR's data folder (default: `settings.json`, else `\\10.0.0.3\adr4\DATA`) |
 | `--state DIR` | snapshot and log folder (default: `settings.json`, else `adr_changes\` next to the script) |

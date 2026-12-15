@@ -25,6 +25,9 @@ the Paradox tables (never writing to them):
                      the report lists who was logged in during the window.
   4. Failed files -- `Ficheiros com Erros.DB`, ADR's list of files it couldn't play, each
                      with its own time.
+  5. Slots on air -- for each program and ad break on air, the last-access time of its MP3s
+                     on the playout PC (its RADIO folder): played, couldn't play,
+                     skipped, or didn't air (class Plays).
 All 30 tables in DATA are watched and decoded (STATE_TABLES); Utilizador.DB's Password is dropped
 on reading, never stored.
 
@@ -38,7 +41,7 @@ Usage:
     python adr_change_monitor.py              # one check: report changes since the last one
     python adr_change_monitor.py --dry-run    # compare everything now, change nothing
     python adr_change_monitor.py --baseline   # record snapshots without diffing
-    --data DIR, --state DIR, --interval SECONDS override the defaults (DATA_DIR below,
+    --data DIR, --media DIR, --state DIR, --interval SECONDS override the defaults (DATA_DIR below,
     adr_changes/, 60), which can also come from settings.json next to this file.
 Exits 1 when ADR's tables can't be read. `run` keeps one copy running (monitor.lock)
 and writes monitor.pid, monitor.log (start, hourly "alive", read errors).
@@ -449,6 +452,16 @@ How to read it:
   (nobody logged in)  ADR itself, or someone not logged in to Gestão
 Logins and logouts go back {days} days, from ADR's own session history.
 Edits are tracked from {start}, when this file was started.
+
+Slots on air (programs from the playlist, and the hourly "Pub das" ad breaks) get one
+line each when they're over, from when ADR last opened their MP3s on the playout PC
+(the files' last-access time; for a short file that's when it finished):
+  played "A_ORIGAMI 1" (10:00 slot): opened 10:03:51    all its replay/ad files opened
+  played part of ...       some of them weren't opened
+  couldn't play ...        a file is in ADR's failed-files list
+  skipped ...? taken at    ADR took the slot, but none of its files was opened
+  didn't air ...           ADR never took it (manual mode?) and opened none of its files
+A file opened by someone over the network (browsing the share) is marked as not ADR.
 """
 
 
@@ -937,6 +950,291 @@ def write_history(state_dir, st=None):
         pass   # open in a program that locks it (Excel): written again after the next change
 
 
+# ============================================================================= #
+# Slots on air: did ADR open the slot's files?
+# ADR stamps a play time only on music and jingles (LastDateTime); a replay or an ad
+# leaves no trace in its tables. Its MP3s' last-access time does: Windows sets it when
+# ADR opens the file. So, for the slots on air now (Playlist rows, and the hourly
+# "Pub das HH" breaks), the monitor reads those files' last-access times on the
+# playout PC's \\10.0.0.3\radio share (one small request per file, never the audio)
+# and gives each slot a verdict: played / couldn't play / skipped / not taken.
+# A file opened by someone over the network (Explorer, ...) is told apart with
+# NetFileEnum, which lists network opens with the user; ADR's own opens are local.
+# ============================================================================= #
+MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
+PLAYS = "plays.json"                        # the slots being watched, last-access times seen
+SLOT_LEAD = datetime.timedelta(minutes=15)  # start watching a slot this long before it
+SLOT_EARLY = datetime.timedelta(minutes=10)  # an open this long before the slot counts
+SLOT_GRACE = datetime.timedelta(minutes=20)  # after its expected end: then the verdict
+SLOT_MAX_LEN = datetime.timedelta(hours=3)
+MAIN_FOLDERS = ("auto_e_replays", "spots", "rms")   # the files a verdict is about
+INDEX_EVERY = 3600                           # re-list the media folders (seconds)
+
+
+def _media_rel(path, media_dir):
+    return os.path.relpath(path, media_dir).replace("/", "\\")
+
+
+def media_index(media_dir):
+    """{lower-case file name: [paths]} of every file on the media share (~5000, ~1 s)."""
+    out = {}
+    for root, _, files in os.walk(media_dir):
+        for fn in files:
+            out.setdefault(fn.lower(), []).append(os.path.join(root, fn))
+    return out
+
+
+def network_opens(server):
+    """{lower-case file name: user} for files opened over the network on `server`, or None
+    if that can't be asked (not Windows, no rights)."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import ctypes.wintypes as w
+
+    class FILE_INFO_3(ctypes.Structure):
+        _fields_ = [("id", w.DWORD), ("perms", w.DWORD), ("locks", w.DWORD),
+                    ("path", w.LPWSTR), ("user", w.LPWSTR)]
+    net = ctypes.WinDLL("netapi32")
+    buf, read, total, resume = ctypes.c_void_p(), w.DWORD(), w.DWORD(), ctypes.c_size_t(0)
+    rc = net.NetFileEnum(ctypes.c_wchar_p(server), None, None, 3, ctypes.byref(buf),
+                         w.DWORD(0xFFFFFFFF), ctypes.byref(read), ctypes.byref(total),
+                         ctypes.byref(resume))
+    if rc not in (0, 234) or not buf.value:   # 234: more data (the first part is enough)
+        return None if rc not in (0, 234) else {}
+    try:
+        arr = ctypes.cast(buf, ctypes.POINTER(FILE_INFO_3 * read.value)).contents
+        return {os.path.basename(f.path or "").lower(): f.user or "?" for f in arr}
+    finally:
+        net.NetApiBufferFree(buf)
+
+
+def _hms(v):
+    """'14:59:24' or ms since midnight -> seconds since midnight, else None."""
+    if isinstance(v, int) and 0 <= v < 86_400_000:
+        return v // 1000
+    try:
+        h, m, s = (int(x) for x in str(v).strip().split(":"))
+        return h * 3600 + m * 60 + s
+    except ValueError:
+        return None
+
+
+def _nearest(day_secs, around):
+    """The datetime at `day_secs` past midnight that is nearest to `around`."""
+    base = datetime.datetime.combine(around.date(), datetime.time()) + \
+        datetime.timedelta(seconds=day_secs)
+    return min((base + datetime.timedelta(days=d) for d in (-1, 0, 1)),
+               key=lambda t: abs(t - around))
+
+
+class Plays:
+    def __init__(self, state_dir, media_dir=MEDIA_DIR):
+        self.state_dir = state_dir
+        self.media_dir = media_dir
+        self.server = "\\\\" + media_dir.lstrip("\\").split("\\")[0]
+        self.path = os.path.join(state_dir, PLAYS)
+        self.st = load_json(self.path) or {}
+        self.st.setdefault("slots", {})
+        self.st.setdefault("files", {})
+        self.index, self.index_at, self.index_miss_at = None, 0.0, 0.0
+
+    # --- what is on air ------------------------------------------------------ #
+    def _schedule(self, now):
+        """Slots that are on (or about to be on) now: {key: slot}. From the snapshots."""
+        pl = (load_state(self.state_dir, "Playlist.DB") or {}).get("rows", {})
+        al = (load_state(self.state_dir, "Alinhamentos.DB") or {}).get("rows", {})
+        lines = Alignments._by_alignment(
+            (load_state(self.state_dir, "Linha Alinhamento.DB") or {}).get("rows", {}))
+        out = {}
+        for rec in pl.values():
+            aid = _g(rec, "ID Alinhamento")
+            a = al.get(aid, {})
+            name = _g(rec, "Nome Alinhamento") or _g(a, "Nome")
+            files = list(dict.fromkeys(_g(r, "Nome ficheiro") for r in lines.get(aid, [])
+                                       if _g(r, "Nome ficheiro")))
+            if not name or not files:
+                continue
+            length = a.get("TempoMS") if isinstance(a.get("TempoMS"), int) else 0
+            if _g(rec, "Data"):   # a program on a date
+                try:
+                    d = datetime.datetime.strptime(_g(rec, "Data"), "%d/%m/%Y")
+                except ValueError:
+                    continue
+                secs = _hms(rec.get("Hora"))
+                if secs is None:
+                    continue
+                at, pub = d + datetime.timedelta(seconds=secs), False
+            else:                 # an ad break every day; its Hora is when ADR last took it
+                secs = _hms(a.get("Hora"))
+                if secs is None or not length:
+                    continue
+                at, pub = _nearest(secs, now), True
+            if not (at - SLOT_LEAD <= now <= at + SLOT_LEAD * 2):
+                continue
+            key = f"{aid}@{at:%Y-%m-%dT%H:%M}"
+            out[key] = {"aid": aid, "row": _g(rec, "ID"), "name": name, "at": at.isoformat(),
+                        "len": min(length, SLOT_MAX_LEN.total_seconds() * 1000), "pub": pub,
+                        "files": files, "hora": _g(rec, "Hora")}
+        return out, {_g(r, "ID"): r for r in pl.values()}
+
+    @staticmethod
+    def _end(s):
+        at = datetime.datetime.fromisoformat(s["at"])
+        taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else at
+        return max(at, taken) + datetime.timedelta(milliseconds=s["len"]) + SLOT_GRACE
+
+    # --- the files ----------------------------------------------------------- #
+    def _paths(self, name):
+        now = time.time()
+        if self.index is None or now - self.index_at > INDEX_EVERY:
+            self.index, self.index_at = media_index(self.media_dir), now
+        hit = self.index.get(name.lower())
+        if hit is None and now - self.index_miss_at > 600 and now - self.index_at > 60:
+            self.index, self.index_at, self.index_miss_at = media_index(self.media_dir), now, now
+            hit = self.index.get(name.lower())
+        return hit or []
+
+    def _atime(self, name):
+        best = None
+        for p in self._paths(name):
+            try:
+                a = os.stat(p).st_atime   # the live value (a folder listing lags behind)
+            except OSError:
+                continue
+            best = a if best is None else max(best, a)
+        return best
+
+    def _is_main(self, name):
+        return any(_media_rel(p, self.media_dir).split("\\")[0].lower() in MAIN_FOLDERS
+                   for p in self._paths(name))
+
+    # --- one check ----------------------------------------------------------- #
+    def tick(self, now=None, failed_rows=None):
+        """Watch the slots on air; return the events of slots that got their verdict."""
+        now = now or datetime.datetime.now().replace(microsecond=0)
+        slots, files = self.st["slots"], self.st["files"]
+        sched, pl_rows = self._schedule(now)
+        for key, s in sched.items():
+            old = slots.get(key)
+            if old is None:
+                s["seen"] = now.isoformat()
+                s["opens"], s["net"] = {}, {}
+                slots[key] = s
+            elif not old.get("taken"):
+                old["files"] = s["files"]   # ad breaks get rebuilt before they air
+                old["len"] = s["len"]
+        # Taken: a program's Playlist row goes; an ad break's Hora becomes the take time.
+        for key, s in slots.items():
+            if s.get("taken") or s.get("done"):
+                continue
+            at = datetime.datetime.fromisoformat(s["at"])
+            row = pl_rows.get(s["row"])
+            if not s["pub"]:
+                if row is None or _g(row, "ID Alinhamento") != s["aid"]:
+                    s["taken"], s["taken_approx"] = now.isoformat(), True
+            elif row is not None:
+                secs = _hms(row.get("Hora"))
+                if secs is not None:
+                    t = _nearest(secs, at)
+                    # Unchanged since we started watching, yet "taken" after that: it's
+                    # yesterday's take time.
+                    stale = (_g(row, "Hora") == s["hora"]
+                             and t > datetime.datetime.fromisoformat(s["seen"]))
+                    if at - SLOT_LEAD <= t <= now and not stale:
+                        s["taken"] = t.isoformat()
+        # Last-access times of the files of slots on air.
+        active = [s for s in slots.values() if not s.get("done")]
+        names = {n for s in active for n in s["files"]}
+        changed = {}
+        for n in names:
+            a = self._atime(n)
+            if a is None:
+                continue
+            prev = files.get(n, {}).get("atime")
+            files[n] = {"atime": a, "seen": now.isoformat()}
+            if prev is None or a > prev + 0.5:
+                changed[n] = datetime.datetime.fromtimestamp(a).replace(microsecond=0)
+        net = network_opens(self.server) if changed else None
+        for n, t in changed.items():
+            mine = [s for s in active if n in s["files"]
+                    and datetime.datetime.fromisoformat(s["at"]) - SLOT_EARLY <= t <= self._end(s)]
+            if not mine:
+                continue
+            s = max(mine, key=lambda s: s["at"])
+            if net and n.lower() in net:
+                s["net"].setdefault(n, [t.isoformat(), net[n.lower()]])
+            else:
+                s["opens"].setdefault(n, t.isoformat())
+        # Verdicts.
+        events = []
+        for key, s in slots.items():
+            if s.get("done"):
+                continue
+            main = [n for n in s["files"] if self._is_main(n)] or s["files"]
+            all_open = all(n in s["opens"] for n in main)
+            if all_open or now >= self._end(s):
+                if not all_open and failed_rows is None:
+                    failed_rows = self._failed_rows()
+                events.append(self._verdict(s, main, failed_rows or []))
+                s["done"] = now.isoformat()
+        # Forget slots a day after they're done; files nobody watches.
+        cut = (now - datetime.timedelta(days=1)).isoformat()
+        for key in [k for k, s in slots.items() if s.get("done") and s["done"] < cut]:
+            del slots[key]
+        watched = {n for s in slots.values() if not s.get("done") for n in s["files"]}
+        for n in [n for n in files if n not in watched]:
+            del files[n]
+        write_json(self.path, self.st)
+        return events
+
+    def _failed_rows(self):
+        return list((load_state(self.state_dir, FAILED_FILES) or {}).get("rows", {}).values())
+
+    def _verdict(self, s, main, failed_rows):
+        at = datetime.datetime.fromisoformat(s["at"])
+        end = self._end(s)
+        slot = f'"{s["name"]}"' + ("" if s["pub"] else f" ({at:%H:%M} slot)")
+        opens = {n: datetime.datetime.fromisoformat(t) for n, t in s["opens"].items()}
+        wanted = {n.lower() for n in s["files"]}
+        failed = sorted((t, os.path.basename(_g(r, "Fich"))) for r in failed_rows
+                        for t in [_dt(r, "Date", "Time")]
+                        if t and at - SLOT_EARLY <= t <= end
+                        and os.path.basename(_g(r, "Fich")).lower() in wanted)
+        listing = len(s["files"]) <= 3
+        more = []
+        for n in s["files"]:
+            if n in opens:
+                if listing or n in main:
+                    more.append(f"opened {opens[n]:%H:%M:%S}  {n}")
+            elif n in main:
+                more.append(f"not opened        {n}" if self._paths(n) else
+                            f"not found         {n}  (not on {self.media_dir})")
+        for n, (t, user) in s["net"].items():
+            more.append(f"opened {datetime.datetime.fromisoformat(t):%H:%M:%S}  {n}  "
+                        f"(by {user} over the network: not ADR)")
+        for t, fich in failed:
+            more.append(f"failed {t:%H:%M:%S}  {fich}  (ADR's failed-files list)")
+        main_open = [opens[n] for n in main if n in opens]
+        taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else None
+        if main_open and len(main_open) == len(main):
+            t = min(main_open)
+            return event(t, f"{t:%H:%M:%S}", "ADR", f"played {slot}: opened {t:%H:%M:%S}", more)
+        if main_open:
+            t = min(main_open)
+            return event(t, f"{t:%H:%M:%S}", "ADR",
+                         f"played part of {slot}: {len(main_open)} of {len(main)} files opened", more)
+        if failed:
+            t = failed[0][0]
+            return event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {slot}", more)
+        if taken:
+            clock = f"{taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
+            when = f"about {taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
+            return event(taken, clock, "ADR",
+                         f"skipped {slot}? taken at {when}, but none of its files was opened", more)
+        return event(at, f"{at:%H:%M}", "ADR", f"didn't air {slot}: never taken, no file opened", more)
+
+
 _UNSET = object()
 
 
@@ -1088,7 +1386,14 @@ def single_instance(state_dir):
     return f
 
 
-def watch(data_dir, state_dir, interval):
+def add_events(state_dir, events):
+    with open(os.path.join(state_dir, EVENTS), "a", encoding="utf-8") as f:
+        for e in sorted(events, key=lambda e: e["t"]):
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    write_history(state_dir)
+
+
+def watch(data_dir, state_dir, interval, media_dir=MEDIA_DIR):
     lock = single_instance(state_dir)
     if lock is None:
         if sys.stdout:
@@ -1107,6 +1412,7 @@ def watch(data_dir, state_dir, interval):
         except (OSError, ValueError) as ex:
             mlog(state_dir, f"could not rebuild history.txt: {ex}")
     errors, last_beat, n = 0, time.monotonic(), 0
+    plays, play_errors = Plays(state_dir, media_dir), 0
     st = load_json(st_path) or {}
     if st.get("interval") != interval:   # shown in history.txt's intro
         st["interval"] = interval
@@ -1126,6 +1432,17 @@ def watch(data_dir, state_dir, interval):
             errors += 1
             if errors in (1, 10) or errors % 360 == 0:
                 mlog(state_dir, f"check failed ({errors} in a row): {type(ex).__name__}: {ex}")
+        try:   # the slots on air: were their files opened?
+            evs = plays.tick()
+            if evs:
+                add_events(state_dir, evs)
+            if play_errors:
+                mlog(state_dir, f"reading {media_dir} works again after {play_errors} failed check(s)")
+            play_errors = 0
+        except Exception as ex:
+            play_errors += 1
+            if play_errors in (1, 10) or play_errors % 360 == 0:
+                mlog(state_dir, f"slot check failed ({play_errors} in a row): {type(ex).__name__}: {ex}")
         if time.monotonic() - last_beat >= 3600:
             mlog(state_dir, "alive")
             last_beat = time.monotonic()
@@ -1153,11 +1470,14 @@ def main():
     settings = load_settings()
     data_dir = settings.get("data") or DATA_DIR
     state_dir = settings.get("state") or DEFAULT_STATE
+    media_dir = settings.get("media") or MEDIA_DIR
     ap = argparse.ArgumentParser(description="Read-only 'what changed' monitor for ADR tables.")
     ap.add_argument("command", nargs="?", choices=["run"],
                     help="run: keep watching (what the scheduled task does); "
                          "without it: one check, then exit")
     ap.add_argument("--data", default=data_dir, help=f"ADR DATA dir (default: {data_dir})")
+    ap.add_argument("--media", default=media_dir,
+                    help=f"ADR's MP3 folders, C:\\RADIO on the playout PC (default: {media_dir})")
     ap.add_argument("--state", default=state_dir, help=f"local snapshot dir (default: {state_dir})")
     ap.add_argument("--interval", type=float, default=float(settings.get("interval") or INTERVAL),
                     help=f"seconds between checks with run (default: {INTERVAL})")
@@ -1174,7 +1494,7 @@ def main():
 
     try:
         if args.command == "run" and not (args.once or args.baseline or args.dry_run):
-            watch(args.data, args.state, args.interval)
+            watch(args.data, args.state, args.interval, args.media)
             return
         if args.baseline or args.dry_run:
             ok, _ = run(args.data, args.state, args.baseline, args.dry_run)
