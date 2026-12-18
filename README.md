@@ -1,6 +1,8 @@
 # ADR change monitor
 
-> **Replaced by [ADR monitor](https://github.com/TecnicaRuc/adr-monitor)** (December 2026), which does what this monitor and the ADR play monitor did, in one process. This repository is kept for reference; install `adr-monitor` instead.A read-only "what changed" monitor for the ADR 4 radio-automation database: *what changed in
+> **Replaced by [ADR monitor](https://github.com/TecnicaRuc/adr-monitor)** (December 2026), which does what this monitor and the ADR play monitor did, in one process. This repository is kept for reference; install `adr-monitor` instead.
+
+A read-only "what changed" monitor for the ADR 4 radio-automation database: *what changed in
 ADR, and who did it*. ADR's own "Histórico Global" screen can't answer that, because its source
 table (`Log.DB`) is dead: nothing writes to it. ADR doesn't record *when* anything was edited
 either, so this monitor compares ADR's tables (the alignments every minute, the rest every 5
