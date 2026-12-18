@@ -117,9 +117,11 @@ have been opened):
   set), but opened none of its files.
 - **didn't air**: ADR never took it, e.g. it was in manual mode.
 - The times are the files' last-access times, which Windows sets when ADR opens a file. For a
-  file of a few seconds that's in effect when it finished. Someone browsing the share also
-  sets them: a file opened over the network (it shows in the server's open files, with the
-  user) is listed as `by RUC over the network: not ADR` and doesn't count.
+  file of a few seconds that's in effect when it finished. A file that was open over the
+  network at the time (it shows in the server's open files, with the user) is marked
+  `(over the network, as RUC)`: that's usually ADR playing it from another PC, as user RUC
+  (long replays are always seen this way), but someone browsing the share would show the
+  same, under their own user.
 - Only slots seen in the playlist before they aired are checked: a slot that aired while the
   monitor wasn't running gets no line.
 

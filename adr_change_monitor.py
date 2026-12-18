@@ -461,7 +461,8 @@ line each when they're over, from when ADR last opened their MP3s on the playout
   couldn't play ...        a file is in ADR's failed-files list
   skipped ...? taken at    ADR took the slot, but none of its files was opened
   didn't air ...           ADR never took it (manual mode?) and opened none of its files
-A file opened by someone over the network (browsing the share) is marked as not ADR.
+A file that was open over the network then (ADR on another PC, or someone browsing the
+share) says so, with the user it was opened as, e.g. "(over the network, as RUC)".
 """
 
 
@@ -958,8 +959,9 @@ def write_history(state_dir, st=None):
 # "Pub das HH" breaks), the monitor reads those files' last-access times on the
 # playout PC's \\10.0.0.3\radio share (one small request per file, never the audio)
 # and gives each slot a verdict: played / couldn't play / skipped / not taken.
-# A file opened by someone over the network (Explorer, ...) is told apart with
-# NetFileEnum, which lists network opens with the user; ADR's own opens are local.
+# A file open over the network when its access time changed is noted, with the user
+# (NetFileEnum): that's usually ADR playing it from another PC (user RUC), but it could be
+# someone browsing the share.
 # ============================================================================= #
 MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
 PLAYS = "plays.json"                        # the slots being watched, last-access times seen
@@ -1162,10 +1164,10 @@ class Plays:
             if not mine:
                 continue
             s = max(mine, key=lambda s: s["at"])
-            if net and n.lower() in net:
-                s["net"].setdefault(n, [t.isoformat(), net[n.lower()]])
-            else:
-                s["opens"].setdefault(n, t.isoformat())
+            if n not in s["opens"]:
+                s["opens"][n] = t.isoformat()
+                if net and n.lower() in net:   # e.g. RUC: ADR on another PC, playing it
+                    s["net"][n] = [t.isoformat(), net[n.lower()]]
         # Verdicts.
         events = []
         for key, s in slots.items():
@@ -1206,13 +1208,12 @@ class Plays:
         for n in s["files"]:
             if n in opens:
                 if listing or n in main:
-                    more.append(f"opened {opens[n]:%H:%M:%S}  {n}")
+                    via = s["net"].get(n)
+                    more.append(f"opened {opens[n]:%H:%M:%S}  {n}"
+                                + (f"  (over the network, as {via[1]})" if via else ""))
             elif n in main:
                 more.append(f"not opened        {n}" if self._paths(n) else
                             f"not found         {n}  (not on {self.media_dir})")
-        for n, (t, user) in s["net"].items():
-            more.append(f"opened {datetime.datetime.fromisoformat(t):%H:%M:%S}  {n}  "
-                        f"(by {user} over the network: not ADR)")
         for t, fich in failed:
             more.append(f"failed {t:%H:%M:%S}  {fich}  (ADR's failed-files list)")
         main_open = [opens[n] for n in main if n in opens]
