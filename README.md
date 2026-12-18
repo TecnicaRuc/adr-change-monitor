@@ -136,15 +136,17 @@ have been opened):
 - **skipped?**: ADR took the slot (its playlist row went, or the ad break's start time was
   set), but opened none of its files.
 - **unclear**: its files were only seen opened from another PC (someone in ADR or Explorer on,
-  say, 10.0.0.6). The on-air ADR opens its files on the playout PC itself, so that's not it
+  say, Gestão). The on-air ADR opens its files on Emissão (10.0.0.3) itself, so that's not it
   playing; but a file's last-access time keeps only the latest open, so it may hide ADR
   opening the file just before.
 - **didn't air**: ADR never took it, e.g. it was in manual mode.
 - The times are the files' last-access times, which Windows sets when ADR opens a file. For a
   file of a few seconds that's in effect when it finished. A file that was open over the
   network at the time (it shows in the server's open files) is marked with the user and the
-  PCs using the share then, e.g. `only over the network: RUC from 10.0.0.6`. Every PC
-  connects as RUC, so the PC is the useful part.
+  PCs using the share then, e.g. `only over the network: RUC from Gestão (10.0.0.6)`. Every
+  PC connects as RUC, so the PC is the useful part. 10.0.0.3 is Emissão (the on-air ADR, and
+  the share), 10.0.0.6 Gestão, 10.0.0.162 the work PC (`PC_NAMES` in the script); the CSV
+  keeps the plain addresses.
 - Only slots seen in the playlist before they aired are checked: a slot that aired while the
   monitor wasn't running gets no line.
 

@@ -966,6 +966,7 @@ def write_history(state_dir, st=None):
 # slots/YYYY/MM/slots_YYYYMMDD.csv (fixed columns) for programs.
 # ============================================================================= #
 MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
+PC_NAMES = {"10.0.0.3": "Emissão", "10.0.0.6": "Gestão", "10.0.0.162": "work PC"}
 PLAYS = "plays.json"                        # the slots being watched, last-access times seen
 SLOT_LEAD = datetime.timedelta(minutes=15)  # start watching a slot this long before it
 SLOT_EARLY = datetime.timedelta(minutes=10)  # an open this long before the slot counts
@@ -1243,6 +1244,8 @@ class Plays:
         for n in s["files"]:
             via = net.get(n)
             pcs = ", ".join(via[2]) if via and len(via) > 2 and via[2] else ""
+            named = ", ".join(f"{PC_NAMES[a]} ({a})" if a in PC_NAMES else a
+                              for a in (via[2] if via and len(via) > 2 else []))
             if n in failed:
                 status = "failed"
             elif n in local:
@@ -1258,7 +1261,7 @@ class Plays:
                          "network_pcs": pcs, "failed_at": failed.get(n)})
             if n in opens and (listing or n in main):
                 more.append(f"opened {opens[n]:%H:%M:%S}  {n}" + (
-                    f"  (only over the network: {via[1]} from {pcs or 'another PC'}, not the on-air ADR)"
+                    f"  (only over the network: {via[1]} from {named or 'another PC'}, not the on-air ADR)"
                     if via else ""))
             elif n in main and n not in opens:
                 more.append(f"not opened        {n}" if status != "not_found" else
