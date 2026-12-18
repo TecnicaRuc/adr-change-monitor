@@ -461,8 +461,9 @@ line each when they're over, from when ADR last opened their MP3s on the playout
   couldn't play ...        a file is in ADR's failed-files list
   skipped ...? taken at    ADR took the slot, but none of its files was opened
   didn't air ...           ADR never took it (manual mode?) and opened none of its files
-A file that was open over the network then (ADR on another PC, or someone browsing the
-share) says so, with the user it was opened as, e.g. "(over the network, as RUC)".
+  unclear ...              its files were only opened from another PC (not the on-air ADR),
+                           which would hide ADR opening them just before
+Programs should read slots\\YYYY\\MM\\slots_YYYYMMDD.csv instead of this file.
 """
 
 
@@ -959,9 +960,10 @@ def write_history(state_dir, st=None):
 # "Pub das HH" breaks), the monitor reads those files' last-access times on the
 # playout PC's \\10.0.0.3\radio share (one small request per file, never the audio)
 # and gives each slot a verdict: played / couldn't play / skipped / not taken.
-# A file open over the network when its access time changed is noted, with the user
-# (NetFileEnum): that's usually ADR playing it from another PC (user RUC), but it could be
-# someone browsing the share.
+# A file open over the network when its access time changed (NetFileEnum) was opened from
+# another PC (every PC connects as RUC; NetSessionEnum names the PCs): the on-air ADR opens
+# its files locally, so such a slot is "unclear". Results: history.txt for people,
+# slots/YYYY/MM/slots_YYYYMMDD.csv (fixed columns) for programs.
 # ============================================================================= #
 MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
 PLAYS = "plays.json"                        # the slots being watched, last-access times seen
@@ -1007,6 +1009,32 @@ def network_opens(server):
     try:
         arr = ctypes.cast(buf, ctypes.POINTER(FILE_INFO_3 * read.value)).contents
         return {os.path.basename(f.path or "").lower(): f.user or "?" for f in arr}
+    finally:
+        net.NetApiBufferFree(buf)
+
+
+def network_clients(server):
+    """The other PCs (name or address) that used `server`'s shares in the last 2 minutes,
+    e.g. ["10.0.0.6"]; [] if that can't be asked."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    import ctypes.wintypes as w
+
+    class SESSION_INFO_10(ctypes.Structure):
+        _fields_ = [("cname", w.LPWSTR), ("user", w.LPWSTR), ("time", w.DWORD), ("idle", w.DWORD)]
+    net = ctypes.WinDLL("netapi32")
+    buf, read, total, resume = ctypes.c_void_p(), w.DWORD(), w.DWORD(), w.DWORD(0)
+    rc = net.NetSessionEnum(ctypes.c_wchar_p(server), None, None, 10, ctypes.byref(buf),
+                            w.DWORD(0xFFFFFFFF), ctypes.byref(read), ctypes.byref(total),
+                            ctypes.byref(resume))
+    if rc not in (0, 234) or not buf.value:
+        return []
+    try:
+        me = os.environ.get("COMPUTERNAME", "").upper()
+        arr = ctypes.cast(buf, ctypes.POINTER(SESSION_INFO_10 * read.value)).contents
+        return sorted({(x.cname or "?").lstrip("\\") for x in arr
+                       if x.idle <= 120 and (x.cname or "").lstrip("\\").upper() != me})
     finally:
         net.NetApiBufferFree(buf)
 
@@ -1166,8 +1194,8 @@ class Plays:
             s = max(mine, key=lambda s: s["at"])
             if n not in s["opens"]:
                 s["opens"][n] = t.isoformat()
-                if net and n.lower() in net:   # e.g. RUC: ADR on another PC, playing it
-                    s["net"][n] = [t.isoformat(), net[n.lower()]]
+                if net and n.lower() in net:   # someone on another PC: not the on-air ADR
+                    s["net"][n] = [t.isoformat(), net[n.lower()], network_clients(self.server)]
         # Verdicts.
         events = []
         for key, s in slots.items():
@@ -1178,7 +1206,9 @@ class Plays:
             if all_open or now >= self._end(s):
                 if not all_open and failed_rows is None:
                     failed_rows = self._failed_rows()
-                events.append(self._verdict(s, main, failed_rows or []))
+                ev, verdict, rows = self._verdict(s, main, failed_rows or [])
+                write_slot_rows(self.state_dir, rows, verdict, s, now)
+                events.append(ev)
                 s["done"] = now.isoformat()
         # Forget slots a day after they're done; files nobody watches.
         cut = (now - datetime.timedelta(days=1)).isoformat()
@@ -1194,46 +1224,110 @@ class Plays:
         return list((load_state(self.state_dir, FAILED_FILES) or {}).get("rows", {}).values())
 
     def _verdict(self, s, main, failed_rows):
+        """(history event, verdict, CSV rows) for a slot that's over."""
         at = datetime.datetime.fromisoformat(s["at"])
         end = self._end(s)
         slot = f'"{s["name"]}"' + ("" if s["pub"] else f" ({at:%H:%M} slot)")
         opens = {n: datetime.datetime.fromisoformat(t) for n, t in s["opens"].items()}
-        wanted = {n.lower() for n in s["files"]}
-        failed = sorted((t, os.path.basename(_g(r, "Fich"))) for r in failed_rows
-                        for t in [_dt(r, "Date", "Time")]
-                        if t and at - SLOT_EARLY <= t <= end
-                        and os.path.basename(_g(r, "Fich")).lower() in wanted)
+        net = s["net"]
+        local = {n: t for n, t in opens.items() if n not in net}
+        failed = {}
+        for r in failed_rows:
+            t, fich = _dt(r, "Date", "Time"), os.path.basename(_g(r, "Fich"))
+            if t and at - SLOT_EARLY <= t <= end:
+                for n in s["files"]:
+                    if n.lower() == fich.lower():
+                        failed[n] = min(failed.get(n, t), t)
         listing = len(s["files"]) <= 3
-        more = []
+        more, rows = [], []
         for n in s["files"]:
-            if n in opens:
-                if listing or n in main:
-                    via = s["net"].get(n)
-                    more.append(f"opened {opens[n]:%H:%M:%S}  {n}"
-                                + (f"  (over the network, as {via[1]})" if via else ""))
-            elif n in main:
-                more.append(f"not opened        {n}" if self._paths(n) else
+            via = net.get(n)
+            pcs = ", ".join(via[2]) if via and len(via) > 2 and via[2] else ""
+            if n in failed:
+                status = "failed"
+            elif n in local:
+                status = "opened"
+            elif n in opens:
+                status = "opened_network"
+            elif self._paths(n):
+                status = "not_opened"
+            else:
+                status = "not_found"
+            rows.append({"file": n, "main": n in main, "status": status,
+                         "opened_at": opens.get(n), "network_user": via[1] if via else "",
+                         "network_pcs": pcs, "failed_at": failed.get(n)})
+            if n in opens and (listing or n in main):
+                more.append(f"opened {opens[n]:%H:%M:%S}  {n}" + (
+                    f"  (only over the network: {via[1]} from {pcs or 'another PC'}, not the on-air ADR)"
+                    if via else ""))
+            elif n in main and n not in opens:
+                more.append(f"not opened        {n}" if status != "not_found" else
                             f"not found         {n}  (not on {self.media_dir})")
-        for t, fich in failed:
-            more.append(f"failed {t:%H:%M:%S}  {fich}  (ADR's failed-files list)")
-        main_open = [opens[n] for n in main if n in opens]
+            if n in failed:
+                more.append(f"failed {failed[n]:%H:%M:%S}  {n}  (ADR's failed-files list)")
+        main_local = [local[n] for n in main if n in local]
+        main_net = [opens[n] for n in main if n in opens and n not in local]
         taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else None
-        if main_open and len(main_open) == len(main):
-            t = min(main_open)
-            return event(t, f"{t:%H:%M:%S}", "ADR", f"played {slot}: opened {t:%H:%M:%S}", more)
-        if main_open:
-            t = min(main_open)
-            return event(t, f"{t:%H:%M:%S}", "ADR",
-                         f"played part of {slot}: {len(main_open)} of {len(main)} files opened", more)
+        when = None
+        if taken:
+            when = f"about {taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
+        if main_local and len(main_local) == len(main):
+            t = min(main_local)
+            ev = event(t, f"{t:%H:%M:%S}", "ADR", f"played {slot}: opened {t:%H:%M:%S}", more)
+            return ev, "played", rows
+        if main_local:
+            t = min(main_local)
+            return event(t, f"{t:%H:%M:%S}", "ADR", f"played part of {slot}: "
+                         f"{len(main_local)} of {len(main)} files opened", more), "partly_played", rows
         if failed:
-            t = failed[0][0]
-            return event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {slot}", more)
+            t = min(failed.values())
+            return event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {slot}", more), "failed", rows
+        if main_net:
+            # The on-air ADR opens its files on the playout PC itself. Another PC opening the
+            # file sets the same last-access time, and hides an open by ADR just before it.
+            t = taken or min(main_net)
+            clock = f"{t:%H:%M}" if taken and s.get("taken_approx") else f"{t:%H:%M:%S}"
+            return event(t, clock, "ADR", f"unclear whether {slot} played: "
+                         + (f"taken at {when}, but its" if taken else "its")
+                         + " files were only seen opened from another PC, which would hide "
+                           "ADR opening them", more), "unclear", rows
         if taken:
             clock = f"{taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
-            when = f"about {taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
-            return event(taken, clock, "ADR",
-                         f"skipped {slot}? taken at {when}, but none of its files was opened", more)
-        return event(at, f"{at:%H:%M}", "ADR", f"didn't air {slot}: never taken, no file opened", more)
+            return event(taken, clock, "ADR", f"skipped {slot}? taken at {when}, "
+                         "but none of its files was opened", more), "skipped", rows
+        return event(at, f"{at:%H:%M}", "ADR", f"didn't air {slot}: never taken, no file opened",
+                     more), "not_taken", rows
+
+
+SLOTS_DIR = "slots"
+SLOT_COLUMNS = ("slot_time", "slot", "alignment_id", "kind", "verdict", "taken_at", "taken_exact",
+                "file", "main_file", "file_status", "opened_at", "network_user", "network_pcs",
+                "failed_at", "decided_at")
+
+
+def _ts(t):
+    return t.strftime("%Y-%m-%d %H:%M:%S") if t else ""
+
+
+def write_slot_rows(state_dir, rows, verdict, s, decided):
+    """Append a slot's rows to slots/YYYY/MM/slots_YYYYMMDD.csv (by the slot's date): one row
+    per file. Columns are fixed (SLOT_COLUMNS), for other programs to read."""
+    import csv
+    at = datetime.datetime.fromisoformat(s["at"])
+    taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else None
+    folder = os.path.join(state_dir, SLOTS_DIR, f"{at:%Y}", f"{at:%m}")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"slots_{at:%Y%m%d}.csv")
+    new = not os.path.exists(path)
+    with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(SLOT_COLUMNS)
+        for r in rows:
+            w.writerow([_ts(at), s["name"], s["aid"], "ad_break" if s["pub"] else "program",
+                        verdict, _ts(taken), "" if not taken else ("no" if s.get("taken_approx") else "yes"),
+                        r["file"], "yes" if r["main"] else "no", r["status"], _ts(r["opened_at"]),
+                        r["network_user"], r["network_pcs"], _ts(r["failed_at"]), _ts(decided)])
 
 
 _UNSET = object()

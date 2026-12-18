@@ -74,6 +74,26 @@ and ADR's data folder.
 
 ## Output
 
+For other programs (the play monitor): **`slots\YYYY\MM\slots_YYYYMMDD.csv`**, one file per
+day like the play monitor's, one row per file of each slot, written when the slot's verdict
+is in. The columns don't change:
+
+| Column | |
+|---|---|
+| `slot_time` | when the slot was due (`YYYY-MM-DD HH:MM:SS`) |
+| `slot`, `alignment_id` | the alignment's name and id |
+| `kind` | `program` or `ad_break` |
+| `verdict` | `played`, `partly_played`, `failed`, `unclear`, `skipped`, `not_taken` |
+| `taken_at`, `taken_exact` | when ADR took the slot; `no` = within a minute |
+| `file`, `main_file` | the file; `yes` for replay/program/ad files (the ones the verdict is about) |
+| `file_status` | `opened`, `opened_network`, `failed`, `not_opened`, `not_found` |
+| `opened_at` | the file's last-access time when it changed during the slot |
+| `network_user`, `network_pcs` | for `opened_network`: who had it open, and the other PCs on the share then |
+| `failed_at` | its entry in ADR's failed-files list |
+| `decided_at` | when the monitor gave the verdict |
+
+For people:
+
 `adr_changes\` next to the script (`C:\ADR_Change_Monitor\adr_changes\` by default):
 
 - **`history.txt`: start here.** Everything in one file, oldest first, grouped by day:
@@ -115,13 +135,16 @@ have been opened):
 - **couldn't play**: one of its files is in ADR's failed-files list.
 - **skipped?**: ADR took the slot (its playlist row went, or the ad break's start time was
   set), but opened none of its files.
+- **unclear**: its files were only seen opened from another PC (someone in ADR or Explorer on,
+  say, 10.0.0.6). The on-air ADR opens its files on the playout PC itself, so that's not it
+  playing; but a file's last-access time keeps only the latest open, so it may hide ADR
+  opening the file just before.
 - **didn't air**: ADR never took it, e.g. it was in manual mode.
 - The times are the files' last-access times, which Windows sets when ADR opens a file. For a
   file of a few seconds that's in effect when it finished. A file that was open over the
-  network at the time (it shows in the server's open files, with the user) is marked
-  `(over the network, as RUC)`: that's usually ADR playing it from another PC, as user RUC
-  (long replays are always seen this way), but someone browsing the share would show the
-  same, under their own user.
+  network at the time (it shows in the server's open files) is marked with the user and the
+  PCs using the share then, e.g. `only over the network: RUC from 10.0.0.6`. Every PC
+  connects as RUC, so the PC is the useful part.
 - Only slots seen in the playlist before they aired are checked: a slot that aired while the
   monitor wasn't running gets no line.
 
